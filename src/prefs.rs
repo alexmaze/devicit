@@ -1,0 +1,384 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::paths::{ensure_dir, prefs_path, support_dir};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QualityPreset {
+    Smooth,
+    Balanced,
+    Native,
+}
+
+impl Default for QualityPreset {
+    fn default() -> Self {
+        Self::Balanced
+    }
+}
+
+impl QualityPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Smooth => "流畅",
+            Self::Balanced => "均衡",
+            Self::Native => "原画",
+        }
+    }
+
+    pub fn max_size(self) -> u32 {
+        match self {
+            Self::Smooth => 1280,
+            Self::Balanced => 1920,
+            Self::Native => 0,
+        }
+    }
+
+    pub fn bit_rate(self) -> u32 {
+        match self {
+            Self::Smooth => 4_000_000,
+            Self::Balanced => 8_000_000,
+            Self::Native => 12_000_000,
+        }
+    }
+
+    pub fn max_fps(self) -> u32 {
+        match self {
+            Self::Smooth => 30,
+            Self::Balanced => 60,
+            Self::Native => 60,
+        }
+    }
+
+    pub fn next_lower(self) -> Option<Self> {
+        match self {
+            Self::Native => Some(Self::Balanced),
+            Self::Balanced => Some(Self::Smooth),
+            Self::Smooth => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowGeom {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+pub const CURRENT_LAYOUT_VERSION: u32 = 2;
+
+fn default_stay_awake() -> bool {
+    true
+}
+
+fn default_crosshair() -> bool {
+    false
+}
+
+fn default_display_on() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevicePrefs {
+    #[serde(default = "default_crosshair")]
+    pub crosshair: bool,
+    #[serde(default = "default_stay_awake")]
+    pub stay_awake: bool,
+    #[serde(default)]
+    pub quality: Option<QualityPreset>,
+    #[serde(default = "default_display_on")]
+    pub display_on: bool,
+}
+
+impl DevicePrefs {
+    fn with_defaults(stay_awake: bool) -> Self {
+        Self {
+            crosshair: default_crosshair(),
+            stay_awake,
+            quality: None,
+            display_on: default_display_on(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Prefs {
+    pub quality: QualityPreset,
+    pub last_serial: Option<String>,
+    pub adb_path: Option<PathBuf>,
+    #[serde(default)]
+    pub hdc_path: Option<PathBuf>,
+    pub window: Option<WindowGeom>,
+    #[serde(default)]
+    pub layout_version: u32,
+    #[serde(default = "default_stay_awake")]
+    pub stay_awake: bool,
+    pub stay_awake_dirty: bool,
+    pub stay_awake_original: Option<String>,
+    #[serde(default)]
+    pub stay_awake_originals: HashMap<String, String>,
+    #[serde(default)]
+    pub devices: HashMap<String, DevicePrefs>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            quality: QualityPreset::Balanced,
+            last_serial: None,
+            adb_path: None,
+            hdc_path: None,
+            window: None,
+            layout_version: CURRENT_LAYOUT_VERSION,
+            stay_awake: true,
+            stay_awake_dirty: false,
+            stay_awake_original: None,
+            stay_awake_originals: HashMap::new(),
+            devices: HashMap::new(),
+        }
+    }
+}
+
+impl Prefs {
+    pub fn load() -> Self {
+        let path = prefs_path();
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .map(|mut prefs| {
+                prefs.migrate_stay_awake();
+                prefs
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        ensure_dir(&support_dir())?;
+        fs::write(prefs_path(), serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    pub fn save_window_geom(&self) -> Result<()> {
+        let mut disk = Self::load();
+        disk.window = self.window.clone();
+        disk.layout_version = self.layout_version;
+        disk.save()
+    }
+
+    pub fn crosshair_for(&self, serial: &str) -> bool {
+        self.devices
+            .get(serial)
+            .map(|device| device.crosshair)
+            .unwrap_or_else(default_crosshair)
+    }
+
+    pub fn stay_awake_for(&self, serial: &str) -> bool {
+        self.devices
+            .get(serial)
+            .map(|device| device.stay_awake)
+            .unwrap_or(self.stay_awake)
+    }
+
+    pub fn quality_for(&self, serial: &str) -> QualityPreset {
+        self.devices
+            .get(serial)
+            .and_then(|device| device.quality)
+            .unwrap_or(self.quality)
+    }
+
+    pub fn display_on_for(&self, serial: &str) -> bool {
+        self.devices
+            .get(serial)
+            .map(|device| device.display_on)
+            .unwrap_or_else(default_display_on)
+    }
+
+    pub fn set_device_crosshair(&mut self, serial: &str, enabled: bool) {
+        self.device_entry_mut(serial).crosshair = enabled;
+    }
+
+    pub fn set_device_stay_awake(&mut self, serial: &str, enabled: bool) {
+        self.device_entry_mut(serial).stay_awake = enabled;
+    }
+
+    pub fn set_device_quality(&mut self, serial: &str, quality: QualityPreset) {
+        self.device_entry_mut(serial).quality = Some(quality);
+    }
+
+    pub fn set_device_display_on(&mut self, serial: &str, on: bool) {
+        self.device_entry_mut(serial).display_on = on;
+    }
+
+    pub fn save_device_crosshair(&self, serial: &str) -> Result<()> {
+        let mut disk = Self::load();
+        disk.set_device_crosshair(serial, self.crosshair_for(serial));
+        disk.save()
+    }
+
+    pub fn save_session_state(&self) -> Result<()> {
+        let mut disk = Self::load();
+        disk.quality = self.quality;
+        disk.last_serial = self.last_serial.clone();
+        disk.adb_path = self.adb_path.clone();
+        disk.hdc_path = self.hdc_path.clone();
+        disk.stay_awake = self.stay_awake;
+        disk.stay_awake_dirty = self.stay_awake_dirty;
+        disk.stay_awake_original = self.stay_awake_original.clone();
+        disk.stay_awake_originals = self.stay_awake_originals.clone();
+        for (serial, device) in &self.devices {
+            disk.set_device_stay_awake(serial, device.stay_awake);
+            if let Some(quality) = device.quality {
+                disk.set_device_quality(serial, quality);
+            }
+            disk.set_device_display_on(serial, device.display_on);
+        }
+        disk.save()
+    }
+
+    fn device_entry_mut(&mut self, serial: &str) -> &mut DevicePrefs {
+        let stay_awake = self.stay_awake;
+        self.devices
+            .entry(serial.to_string())
+            .or_insert_with(|| DevicePrefs::with_defaults(stay_awake))
+    }
+
+    fn migrate_stay_awake(&mut self) {
+        if self.stay_awake_originals.is_empty()
+            && self.stay_awake_dirty
+            && let (Some(serial), Some(original)) =
+                (self.last_serial.clone(), self.stay_awake_original.clone())
+        {
+            self.stay_awake_originals.insert(serial, original);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn old_prefs_json() -> &'static str {
+        r#"{
+          "quality": "Balanced",
+          "last_serial": "SERIAL-A",
+          "adb_path": null,
+          "window": { "x": 1.0, "y": 2.0, "width": 3.0, "height": 4.0 },
+          "layout_version": 2,
+          "stay_awake": false,
+          "stay_awake_dirty": false,
+          "stay_awake_original": "0",
+          "stay_awake_originals": {}
+        }"#
+    }
+
+    #[test]
+    fn old_prefs_without_devices_keep_global_stay_awake_default() {
+        let prefs: Prefs = serde_json::from_str(old_prefs_json()).unwrap();
+        assert!(prefs.devices.is_empty());
+        assert!(!prefs.stay_awake_for("SERIAL-A"));
+        assert!(!prefs.crosshair_for("SERIAL-A"));
+        assert!(!prefs.stay_awake_for("SERIAL-B"));
+        assert_eq!(prefs.quality_for("SERIAL-A"), QualityPreset::Balanced);
+        assert!(prefs.display_on_for("SERIAL-A"));
+    }
+
+    #[test]
+    fn device_flags_are_independent_and_fallback_to_defaults() {
+        let mut prefs: Prefs = serde_json::from_str(old_prefs_json()).unwrap();
+        prefs.set_device_crosshair("SERIAL-A", true);
+        prefs.set_device_stay_awake("SERIAL-A", true);
+        prefs.set_device_stay_awake("SERIAL-B", false);
+        prefs.set_device_quality("SERIAL-A", QualityPreset::Native);
+        prefs.set_device_quality("SERIAL-B", QualityPreset::Smooth);
+        prefs.set_device_display_on("SERIAL-A", false);
+
+        assert!(prefs.crosshair_for("SERIAL-A"));
+        assert!(prefs.stay_awake_for("SERIAL-A"));
+        assert!(!prefs.crosshair_for("SERIAL-B"));
+        assert!(!prefs.stay_awake_for("SERIAL-B"));
+        assert!(!prefs.stay_awake_for("SERIAL-C"));
+        assert_eq!(prefs.quality_for("SERIAL-A"), QualityPreset::Native);
+        assert_eq!(prefs.quality_for("SERIAL-B"), QualityPreset::Smooth);
+        assert_eq!(prefs.quality_for("SERIAL-C"), QualityPreset::Balanced);
+        assert!(!prefs.display_on_for("SERIAL-A"));
+        assert!(prefs.display_on_for("SERIAL-B"));
+    }
+
+    #[test]
+    fn writing_crosshair_keeps_existing_stay_awake() {
+        let mut prefs = Prefs::default();
+        prefs.set_device_stay_awake("SERIAL-A", false);
+        prefs.set_device_quality("SERIAL-A", QualityPreset::Native);
+        prefs.set_device_display_on("SERIAL-A", false);
+        prefs.set_device_crosshair("SERIAL-A", true);
+        assert!(prefs.crosshair_for("SERIAL-A"));
+        assert!(!prefs.stay_awake_for("SERIAL-A"));
+        assert_eq!(prefs.quality_for("SERIAL-A"), QualityPreset::Native);
+        assert!(!prefs.display_on_for("SERIAL-A"));
+    }
+
+    #[test]
+    fn window_geom_merge_keeps_device_flags() {
+        let mut disk = Prefs::default();
+        disk.set_device_crosshair("SERIAL-A", true);
+        disk.set_device_stay_awake("SERIAL-A", false);
+        disk.set_device_quality("SERIAL-A", QualityPreset::Smooth);
+        disk.set_device_display_on("SERIAL-A", false);
+        let mut ui = disk.clone();
+        ui.window = Some(WindowGeom {
+            x: 10.0,
+            y: 20.0,
+            width: 30.0,
+            height: 40.0,
+        });
+        ui.layout_version = CURRENT_LAYOUT_VERSION;
+
+        let mut merged = disk.clone();
+        merged.window = ui.window.clone();
+        merged.layout_version = ui.layout_version;
+
+        assert!(merged.crosshair_for("SERIAL-A"));
+        assert!(!merged.stay_awake_for("SERIAL-A"));
+        assert_eq!(merged.quality_for("SERIAL-A"), QualityPreset::Smooth);
+        assert!(!merged.display_on_for("SERIAL-A"));
+        assert_eq!(merged.window.as_ref().map(|w| w.x), Some(10.0));
+    }
+
+    #[test]
+    fn session_merge_keeps_crosshair_when_updating_stay_awake() {
+        let mut disk = Prefs::default();
+        disk.set_device_crosshair("SERIAL-A", true);
+        disk.set_device_stay_awake("SERIAL-A", true);
+        disk.set_device_quality("SERIAL-A", QualityPreset::Balanced);
+        disk.set_device_display_on("SERIAL-A", true);
+
+        let mut session = disk.clone();
+        session.set_device_stay_awake("SERIAL-A", false);
+        session.set_device_quality("SERIAL-A", QualityPreset::Native);
+        session.set_device_display_on("SERIAL-A", false);
+
+        let mut merged = disk.clone();
+        merged.quality = session.quality;
+        merged.last_serial = session.last_serial.clone();
+        merged.stay_awake = session.stay_awake;
+        merged.stay_awake_originals = session.stay_awake_originals.clone();
+        for (serial, device) in &session.devices {
+            merged.set_device_stay_awake(serial, device.stay_awake);
+            if let Some(quality) = device.quality {
+                merged.set_device_quality(serial, quality);
+            }
+            merged.set_device_display_on(serial, device.display_on);
+        }
+
+        assert!(merged.crosshair_for("SERIAL-A"));
+        assert!(!merged.stay_awake_for("SERIAL-A"));
+        assert_eq!(merged.quality_for("SERIAL-A"), QualityPreset::Native);
+        assert!(!merged.display_on_for("SERIAL-A"));
+    }
+}

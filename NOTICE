@@ -1,0 +1,22 @@
+devicit
+Copyright 2026
+
+This product includes scrcpy-server from the scrcpy project:
+https://github.com/Genymobile/scrcpy
+Copyright (C) 2018 Genymobile
+Copyright (C) 2018-2026 Romain Vimont
+Licensed under the Apache License, Version 2.0.
+
+This product includes the idevice crate:
+https://github.com/jkcoxson/idevice
+Licensed under the MIT License.
+
+This product includes HarmonyOS NEXT device-side screen-casting
+components extracted from the official HOScrcpy SDK
+(hosScrcpy-1.0.20-beta.jar, SHA-256
+aec675b7bc0cf2594cea3b02756d07d6199622a18dc4cfdbdab8f9446863064e):
+https://gitcode.com/OpenHarmonyToolkitsPlaza/HOScrcpy
+Copyright Huawei Device Co., Ltd.
+These closed-source uitest agent and libscrcpy_server libraries are
+bundled so HarmonyOS NEXT USB mirroring can start without a separate
+SDK install. Redistribution follows the upstream HOScrcpy release.

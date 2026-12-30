@@ -1,0 +1,3146 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    App, Bounds, Context, DevicePixels, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, PathBuilder, Pixels,
+    Point, Render, ScrollEvent, SharedString, Styled, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowControlArea, WindowOptions, actions, canvas, div, point, prelude::*, px,
+    rgb, rgba, size, svg,
+};
+use objc2_app_kit::NSCursor;
+use parking_lot::Mutex;
+
+use crate::control::{self, ACTION_DOWN, ACTION_MOVE, ACTION_UP, KEYCODE_HOME};
+use crate::decoder::PixelBuffer;
+use crate::device::{DeviceState, MirrorDevice, Platform};
+use crate::icons;
+use crate::input::InputEvent;
+use crate::keymap;
+use crate::overlay::{CrosshairSnapshot, SharedPointerState, geom_for_short_side};
+use crate::prefs::{CURRENT_LAYOUT_VERSION, Prefs, QualityPreset};
+use crate::session::{self, CommandMsg, SessionHandle, UiEvent};
+use crate::text_input::{TextInput, TextInputEvent};
+use crate::theme::{
+    self, FOOTER_HEIGHT, IME_DRAWER_HEIGHT, QUALITY_BAR_HEIGHT, RAIL_WIDTH, TITLEBAR_HEIGHT,
+    TRAFFIC_LIGHTS_WIDTH, Tooltip,
+};
+
+actions!(
+    devicit,
+    [
+        Quit,
+        About,
+        PickAdb,
+        PickHdc,
+        ToggleIme,
+        FitAspect,
+        ToggleRecord,
+        ToggleCrosshair,
+        Back,
+        Home,
+        Recents,
+        Power,
+        VolUp,
+        VolDown,
+        ToggleStayAwake,
+        ToggleDisplayPower
+    ]
+);
+
+pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-k", ToggleIme, None),
+        KeyBinding::new("cmd-0", FitAspect, None),
+        KeyBinding::new("cmd-shift-r", ToggleRecord, None),
+        KeyBinding::new("cmd-shift-x", ToggleCrosshair, None),
+        KeyBinding::new("cmd-shift-b", Back, None),
+        KeyBinding::new("cmd-shift-h", Home, None),
+        KeyBinding::new("cmd-shift-s", Recents, None),
+        KeyBinding::new("cmd-shift-p", Power, None),
+        KeyBinding::new("cmd-shift-up", VolUp, None),
+        KeyBinding::new("cmd-shift-down", VolDown, None),
+    ]);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.set_menus([Menu::new("devicit").items([
+        MenuItem::action("关于 devicit", About),
+        MenuItem::action("选择 adb…", PickAdb),
+        MenuItem::action("选择 hdc…", PickHdc),
+        MenuItem::separator(),
+        MenuItem::action("贴合画面比例", FitAspect),
+        MenuItem::action("中文输入栏", ToggleIme),
+        MenuItem::action("显示点击标识", ToggleCrosshair),
+        MenuItem::action("永不熄屏", ToggleStayAwake),
+        MenuItem::action("开关物理屏幕", ToggleDisplayPower),
+        MenuItem::separator(),
+        MenuItem::action("退出", Quit),
+    ])]);
+
+    let handle = session::spawn(prefs.clone());
+    let bounds = initial_bounds(cx, &prefs);
+    let activate_rx = Arc::new(Mutex::new(activate_rx));
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(320.), px(480.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("devicit".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(12.), px(12.))),
+            }),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let view = cx.new(|cx| DevicitApp::new(handle, prefs, window, cx));
+            window.focus(&view.read(cx).focus_handle.clone(), cx);
+            let view_clone = view.clone();
+            let activate_rx = activate_rx.clone();
+            let wake_rx = view.read(cx).session.wake_rx.clone();
+            let window_handle = window.window_handle();
+            cx.spawn(async move |cx| {
+                loop {
+                    let wake_rx = wake_rx.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let rx = wake_rx.lock();
+                            let _ = rx.recv_timeout(Duration::from_millis(16));
+                            while rx.try_recv().is_ok() {}
+                        })
+                        .await;
+                    let activated = activate_rx.lock().try_recv().is_ok();
+                    // File dialogs run a modal loop that still drains the main queue.
+                    // `AsyncApp::update` panics if the App is already borrowed, so skip
+                    // this tick and retry on the next wake instead.
+                    let _ = window_handle.update(cx, |_, _, cx| {
+                        if activated {
+                            cx.activate(true);
+                        }
+                        view_clone.update(cx, |app, cx| app.tick(cx));
+                    });
+                }
+            })
+            .detach();
+            view
+        },
+    )
+    .detach();
+    cx.activate(true);
+}
+
+fn initial_bounds(cx: &App, prefs: &Prefs) -> Bounds<Pixels> {
+    if prefs.layout_version == CURRENT_LAYOUT_VERSION {
+        if let Some(geom) = &prefs.window {
+            return Bounds {
+                origin: point(px(geom.x), px(geom.y)),
+                size: size(px(geom.width.max(320.)), px(geom.height.max(480.))),
+            };
+        }
+    }
+    let display = cx.primary_display();
+    let height = display
+        .map(|d| (d.bounds().size.height * 0.78).clamp(px(640.), px(880.)))
+        .unwrap_or(px(800.));
+    let video_h = (height - px(TITLEBAR_HEIGHT + FOOTER_HEIGHT)).max(px(400.));
+    let width = (video_h * 0.45 + px(RAIL_WIDTH)).clamp(px(360.), px(520.));
+    Bounds::centered(None, size(width, height), cx)
+}
+
+struct ToastMsg {
+    text: String,
+    is_error: bool,
+    created: Instant,
+}
+
+struct DevicePane {
+    serial: String,
+    platform: Platform,
+    device_name: String,
+    input: Entity<TextInput>,
+    video_focus: FocusHandle,
+    frame: Option<PixelBuffer>,
+    frame_w: u32,
+    frame_h: u32,
+    fps: f32,
+    quality_selected: QualityPreset,
+    quality_actual: QualityPreset,
+    recording: bool,
+    record_elapsed: Duration,
+    last_record: Option<PathBuf>,
+    pointer: SharedPointerState,
+    crosshair_enabled: bool,
+    stay_awake: bool,
+    record_with_overlay: bool,
+    ime_open: bool,
+    did_initial_fit: bool,
+    dragging: bool,
+    video_bounds: Bounds<Pixels>,
+    pane_width: f32,
+    status: String,
+    display_on: bool,
+}
+
+impl DevicePane {
+    fn new(
+        serial: String,
+        name: String,
+        platform: Platform,
+        pointer: SharedPointerState,
+        quality: QualityPreset,
+        input: Entity<TextInput>,
+        video_focus: FocusHandle,
+        crosshair_enabled: bool,
+        stay_awake: bool,
+        display_on: bool,
+    ) -> Self {
+        if crosshair_enabled {
+            pointer.set_enabled(true);
+        }
+        Self {
+            serial,
+            platform,
+            device_name: name,
+            input,
+            video_focus,
+            frame: None,
+            frame_w: 0,
+            frame_h: 0,
+            fps: 0.0,
+            quality_selected: quality,
+            quality_actual: quality,
+            recording: false,
+            record_elapsed: Duration::ZERO,
+            last_record: None,
+            pointer,
+            crosshair_enabled,
+            stay_awake,
+            record_with_overlay: false,
+            ime_open: false,
+            did_initial_fit: false,
+            dragging: false,
+            video_bounds: Bounds::default(),
+            pane_width: 0.0,
+            status: "已连接".into(),
+            display_on,
+        }
+    }
+
+    fn rendered_video_bounds(&self) -> Option<Bounds<Pixels>> {
+        if self.frame_w == 0 || self.frame_h == 0 {
+            return None;
+        }
+        let b = self.video_bounds;
+        if b.size.width <= px(0.) || b.size.height <= px(0.) {
+            return None;
+        }
+        Some(ObjectFit::Contain.get_bounds(
+            b,
+            size(
+                DevicePixels(self.frame_w as i32),
+                DevicePixels(self.frame_h as i32),
+            ),
+        ))
+    }
+
+    fn map_point(&self, pos: Point<Pixels>, allow_outside: bool) -> Option<(i32, i32)> {
+        let r = self.rendered_video_bounds()?;
+        if r.size.width <= px(0.) || r.size.height <= px(0.) {
+            return None;
+        }
+        if !allow_outside && !r.contains(&pos) {
+            return None;
+        }
+        let nx = ((pos.x - r.origin.x) / r.size.width).clamp(0.0, 1.0);
+        let ny = ((pos.y - r.origin.y) / r.size.height).clamp(0.0, 1.0);
+        let max_x = self.frame_w.saturating_sub(1) as i32;
+        let max_y = self.frame_h.saturating_sub(1) as i32;
+        Some((
+            ((nx * self.frame_w as f32) as i32).clamp(0, max_x),
+            ((ny * self.frame_h as f32) as i32).clamp(0, max_y),
+        ))
+    }
+
+    fn hover_norm(&self, pos: Point<Pixels>) -> Option<(f32, f32)> {
+        let r = self.rendered_video_bounds()?;
+        if r.size.width <= px(0.) || r.size.height <= px(0.) || !r.contains(&pos) {
+            return None;
+        }
+        let nx = ((pos.x - r.origin.x) / r.size.width).clamp(0.0, 1.0);
+        let ny = ((pos.y - r.origin.y) / r.size.height).clamp(0.0, 1.0);
+        Some((nx, ny))
+    }
+}
+
+struct PendingLayout {
+    serials: Vec<String>,
+    target_w: f32,
+    target_h: f32,
+}
+
+struct DevicitApp {
+    session: SessionHandle,
+    focus_handle: FocusHandle,
+    prefs: Prefs,
+    devices: Vec<MirrorDevice>,
+    panes: HashMap<String, DevicePane>,
+    visible_serials: Vec<String>,
+    layout_serials: Vec<String>,
+    layout_request: Option<Vec<String>>,
+    pending_layout: Option<PendingLayout>,
+    locked_pane_widths: HashMap<String, f32>,
+    closing_last: Option<String>,
+    last_viewport_w: f32,
+    focused_serial: Option<String>,
+    dragging_serial: Option<String>,
+    status: String,
+    error: String,
+    toast: Option<ToastMsg>,
+    add_picker_open: bool,
+    pending_focus_ime: Option<String>,
+    pending_focus_video: Option<String>,
+    pending_fit: bool,
+    vol_hold: Option<(String, i32, Instant)>,
+    cursor_hidden: bool,
+    _quit: Subscription,
+    _bounds: Subscription,
+    _activation: Subscription,
+    _input_subs: HashMap<String, Subscription>,
+}
+
+impl DevicitApp {
+    fn new(session: SessionHandle, prefs: Prefs, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let quit = cx.on_app_quit(|this, _| {
+            this.set_system_cursor_hidden(false);
+            this.send(CommandMsg::Shutdown);
+            async {}
+        });
+        let bounds = cx.observe_window_bounds(window, |this, window, _| {
+            let b = window.bounds();
+            this.prefs.layout_version = CURRENT_LAYOUT_VERSION;
+            this.prefs.window = Some(crate::prefs::WindowGeom {
+                x: f32::from(b.origin.x),
+                y: f32::from(b.origin.y),
+                width: f32::from(b.size.width),
+                height: f32::from(b.size.height),
+            });
+            let _ = this.prefs.save_window_geom();
+        });
+        let activation = cx.observe_window_activation(window, |this, window, _| {
+            if window.is_window_active() {
+                this.sync_system_cursor();
+            } else {
+                this.set_system_cursor_hidden(false);
+            }
+        });
+        Self {
+            session,
+            focus_handle: cx.focus_handle(),
+            prefs,
+            devices: Vec::new(),
+            panes: HashMap::new(),
+            visible_serials: Vec::new(),
+            layout_serials: Vec::new(),
+            layout_request: None,
+            pending_layout: None,
+            locked_pane_widths: HashMap::new(),
+            closing_last: None,
+            last_viewport_w: 0.0,
+            focused_serial: None,
+            dragging_serial: None,
+            status: "正在查找设备…".into(),
+            error: String::new(),
+            toast: None,
+            add_picker_open: false,
+            pending_focus_ime: None,
+            pending_focus_video: None,
+            pending_fit: false,
+            vol_hold: None,
+            cursor_hidden: false,
+            _quit: quit,
+            _bounds: bounds,
+            _activation: activation,
+            _input_subs: HashMap::new(),
+        }
+    }
+
+    fn show_toast(&mut self, text: impl Into<String>, is_error: bool) {
+        self.toast = Some(ToastMsg {
+            text: text.into(),
+            is_error,
+            created: Instant::now(),
+        });
+    }
+
+    fn hidden_ready_devices(&self) -> Vec<MirrorDevice> {
+        self.devices
+            .iter()
+            .filter(|d| {
+                d.can_mirror()
+                    && !self.visible_serials.iter().any(|s| s == &d.serial)
+                    && !self.panes.contains_key(&d.serial)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn pane_has_frame(&self, serial: &str) -> bool {
+        self.panes
+            .get(serial)
+            .map(|p| p.frame_w > 0 && p.frame_h > 0)
+            .unwrap_or(false)
+    }
+
+    fn request_layout(&mut self, serials: Vec<String>) {
+        self.layout_request = Some(serials);
+    }
+
+    fn maybe_request_ready_layout(&mut self) {
+        let mut target = self.layout_serials.clone();
+        for serial in &self.visible_serials {
+            if !target.iter().any(|s| s == serial) && self.pane_has_frame(serial) {
+                target.push(serial.clone());
+            }
+        }
+        if target != self.layout_serials {
+            self.request_layout(target);
+        }
+    }
+
+    fn focused_pane(&self) -> Option<&DevicePane> {
+        self.focused_serial
+            .as_ref()
+            .and_then(|serial| self.panes.get(serial))
+    }
+
+    fn ensure_pane(
+        &mut self,
+        serial: String,
+        name: String,
+        platform: Platform,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane) = self.panes.get_mut(&serial) {
+            pane.device_name = name;
+            pane.platform = platform;
+            pane.status = "已连接".into();
+            if !self.visible_serials.iter().any(|s| s == &serial) {
+                self.visible_serials.push(serial.clone());
+            }
+            self.focused_serial = Some(serial.clone());
+            self.maybe_request_ready_layout();
+            return;
+        }
+        let input = cx.new(|cx| TextInput::new(cx, "输入中文或文本，回车发送到手机…"));
+        let serial_for_sub = serial.clone();
+        let sub = cx.subscribe(&input, move |this, _, event: &TextInputEvent, cx| {
+            match event {
+                TextInputEvent::Submit(text) => {
+                    this.commit_text(&serial_for_sub, text.clone());
+                    cx.notify();
+                }
+                TextInputEvent::Cancel => {
+                    if let Some(pane) = this.panes.get_mut(&serial_for_sub) {
+                        pane.ime_open = false;
+                    }
+                    this.pending_focus_video = Some(serial_for_sub.clone());
+                    cx.notify();
+                }
+            }
+        });
+        let disk = Prefs::load();
+        self.prefs.devices = disk.devices;
+        self.prefs.stay_awake = disk.stay_awake;
+        self.prefs.quality = disk.quality;
+        let pane = DevicePane::new(
+            serial.clone(),
+            name,
+            platform,
+            self.session.pointer(&serial),
+            self.prefs.quality_for(&serial),
+            input,
+            cx.focus_handle(),
+            self.prefs.crosshair_for(&serial),
+            self.prefs.stay_awake_for(&serial),
+            self.prefs.display_on_for(&serial),
+        );
+        self.panes.insert(serial.clone(), pane);
+        self._input_subs.insert(serial.clone(), sub);
+        if !self.visible_serials.iter().any(|s| s == &serial) {
+            self.visible_serials.push(serial.clone());
+        }
+        self.focused_serial = Some(serial);
+        self.add_picker_open = false;
+    }
+
+    fn drop_pane(&mut self, serial: &str, reason: String) {
+        if let Some(pane) = self.panes.get_mut(serial) {
+            pane.pointer.reset();
+            pane.pointer.set_enabled(false);
+        }
+        self.panes.remove(serial);
+        self._input_subs.remove(serial);
+        self.visible_serials.retain(|s| s != serial);
+        self.locked_pane_widths.remove(serial);
+        if self.focused_serial.as_deref() == Some(serial) {
+            self.focused_serial = self
+                .layout_serials
+                .iter()
+                .rev()
+                .find(|s| s.as_str() != serial)
+                .cloned()
+                .or_else(|| self.visible_serials.last().cloned());
+        }
+        if self.dragging_serial.as_deref() == Some(serial) {
+            self.dragging_serial = None;
+        }
+        if self.vol_hold.as_ref().map(|(s, _, _)| s.as_str()) == Some(serial) {
+            self.vol_hold = None;
+        }
+        if self.visible_serials.is_empty() {
+            self.layout_serials.clear();
+            self.pending_layout = None;
+            self.locked_pane_widths.clear();
+            self.closing_last = None;
+            self.set_system_cursor_hidden(false);
+            self.status = reason;
+            self.add_picker_open = false;
+            self.request_layout(Vec::new());
+        } else if self.layout_serials.iter().any(|s| s == serial) {
+            let old_count = self.layout_serials.len().max(1) as f32;
+            self.layout_serials.retain(|s| s != serial);
+            self.lock_remaining_widths(old_count);
+            self.request_layout(self.visible_serials.clone());
+        } else {
+            self.maybe_request_ready_layout();
+        }
+    }
+
+    fn lock_remaining_widths(&mut self, old_count: f32) {
+        self.locked_pane_widths.clear();
+        let fallback = if self.last_viewport_w > 1.0 {
+            (self.last_viewport_w / old_count.max(1.0)).max(1.0)
+        } else {
+            320.0
+        };
+        for remain in self.layout_serials.clone() {
+            let width = self
+                .panes
+                .get(&remain)
+                .map(|p| p.pane_width)
+                .filter(|w| *w > 1.0)
+                .unwrap_or(fallback);
+            self.locked_pane_widths.insert(remain, width);
+        }
+    }
+
+    fn begin_close_last(&mut self, serial: &str) {
+        self.closing_last = Some(serial.to_string());
+        let old_count = self.layout_serials.len().max(1) as f32;
+        self.lock_remaining_widths(old_count);
+        self.request_layout(Vec::new());
+    }
+
+    fn finish_closed_panes(&mut self) {
+        if let Some(serial) = self.closing_last.take() {
+            if let Some(pane) = self.panes.get_mut(&serial) {
+                pane.pointer.reset();
+                pane.pointer.set_enabled(false);
+            }
+            self.panes.remove(&serial);
+            self._input_subs.remove(&serial);
+            self.visible_serials.retain(|s| s != &serial);
+            self.locked_pane_widths.remove(&serial);
+            if self.focused_serial.as_deref() == Some(serial.as_str()) {
+                self.focused_serial = self.visible_serials.last().cloned();
+            }
+            if self.dragging_serial.as_deref() == Some(serial.as_str()) {
+                self.dragging_serial = None;
+            }
+            if self.vol_hold.as_ref().map(|(s, _, _)| s.as_str()) == Some(serial.as_str()) {
+                self.vol_hold = None;
+            }
+            self.set_system_cursor_hidden(false);
+            self.status = "已断开".into();
+            self.add_picker_open = false;
+        }
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let events: Vec<UiEvent> = self.session.events.lock().drain(..).collect();
+        let mut dirty = !events.is_empty();
+        for event in events {
+            match event {
+                UiEvent::Devices(devices) => {
+                    self.devices = devices;
+                    if self.add_picker_open && self.hidden_ready_devices().is_empty() {
+                        self.add_picker_open = false;
+                    }
+                }
+                UiEvent::Status { serial, message } => {
+                    self.status = message.clone();
+                    if let Some(serial) = serial.as_ref() {
+                        if let Some(pane) = self.panes.get_mut(serial) {
+                            pane.status = message.clone();
+                        }
+                    }
+                    if !self.visible_serials.is_empty()
+                        && !message.is_empty()
+                        && message != "已连接"
+                    {
+                        self.show_toast(message, false);
+                    }
+                }
+                UiEvent::Error { serial: _, message } => {
+                    self.error = message.clone();
+                    self.status = message.clone();
+                    self.show_toast(message, true);
+                }
+                UiEvent::Connected {
+                    name,
+                    serial,
+                    platform,
+                } => {
+                    self.error.clear();
+                    self.status = "已连接".into();
+                    self.ensure_pane(serial, name, platform, cx);
+                }
+                UiEvent::Disconnected { serial, reason } => {
+                    if reason == "正在切换清晰度" {
+                        if let Some(pane) = self.panes.get_mut(&serial) {
+                            pane.frame = None;
+                            pane.status = reason;
+                        }
+                    } else if self.closing_last.as_deref() == Some(serial.as_str()) {
+                        if let Some(pane) = self.panes.get_mut(&serial) {
+                            pane.status = reason;
+                        }
+                    } else {
+                        self.drop_pane(&serial, reason);
+                    }
+                }
+                UiEvent::Frame {
+                    serial,
+                    buffer,
+                    width,
+                    height,
+                } => {
+                    if let Some(pane) = self.panes.get_mut(&serial) {
+                        let prev_w = pane.frame_w;
+                        let prev_h = pane.frame_h;
+                        pane.frame = Some(buffer);
+                        pane.frame_w = width;
+                        pane.frame_h = height;
+                        if width > 0 && height > 0 {
+                            let orientation_changed = prev_w > 0
+                                && prev_h > 0
+                                && ((width > height) != (prev_w > prev_h));
+                            if !pane.did_initial_fit || orientation_changed {
+                                pane.did_initial_fit = true;
+                                if self.layout_serials.iter().any(|s| s == &serial) {
+                                    self.pending_fit = true;
+                                }
+                            }
+                            self.maybe_request_ready_layout();
+                        }
+                    }
+                }
+                UiEvent::Fps { serial, fps } => {
+                    if let Some(pane) = self.panes.get_mut(&serial) {
+                        pane.fps = fps;
+                    }
+                }
+                UiEvent::Quality {
+                    serial,
+                    selected,
+                    actual,
+                } => {
+                    self.prefs.set_device_quality(&serial, selected);
+                    if let Some(pane) = self.panes.get_mut(&serial) {
+                        pane.quality_selected = selected;
+                        pane.quality_actual = actual;
+                    }
+                }
+                UiEvent::Recording {
+                    serial,
+                    on,
+                    elapsed,
+                    path,
+                } => {
+                    if let Some(pane) = self.panes.get_mut(&serial) {
+                        pane.recording = on;
+                        pane.record_elapsed = elapsed;
+                        if !on {
+                            pane.record_with_overlay = false;
+                        }
+                        if path.is_some() {
+                            pane.last_record = path;
+                        }
+                    }
+                }
+                UiEvent::StayAwake { serial, enabled } => {
+                    self.prefs.set_device_stay_awake(&serial, enabled);
+                    if let Some(pane) = self.panes.get_mut(&serial) {
+                        pane.stay_awake = enabled;
+                    }
+                }
+                UiEvent::DisplayPower { serial, on } => {
+                    self.prefs.set_device_display_on(&serial, on);
+                    if let Some(pane) = self.panes.get_mut(&serial) {
+                        pane.display_on = on;
+                    }
+                }
+            }
+        }
+
+        if let Some(toast) = &self.toast {
+            let ttl = if toast.is_error {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(3)
+            };
+            if toast.created.elapsed() > ttl {
+                self.toast = None;
+                dirty = true;
+            }
+        }
+
+        if let Some((serial, code, started)) = self.vol_hold.clone() {
+            if started.elapsed() > Duration::from_millis(400)
+                && started.elapsed().as_millis() % 120 < 20
+            {
+                self.session.send_key_click(&serial, code);
+            }
+        }
+        if self.panes.values().any(|pane| {
+            pane.crosshair_enabled && pane.pointer.is_animating(Instant::now())
+        }) {
+            dirty = true;
+        }
+        if self.layout_request.is_some() || self.pending_layout.is_some() {
+            dirty = true;
+        }
+        if dirty {
+            cx.notify();
+        }
+    }
+
+    fn send(&self, cmd: CommandMsg) {
+        match cmd {
+            CommandMsg::Input { serial, event } => self.session.send_input(&serial, event),
+            other => {
+                let _ = self.session.cmd_tx.send(other);
+            }
+        }
+    }
+
+    fn send_to(&self, serial: &str, event: InputEvent) {
+        self.session.send_input(serial, event);
+    }
+
+    fn hide_pane(&mut self, serial: &str) {
+        self.send(CommandMsg::Stop(serial.to_string()));
+        if self.visible_serials.len() == 1 && self.visible_serials.iter().any(|s| s == serial) {
+            self.begin_close_last(serial);
+        } else {
+            self.drop_pane(serial, "已断开".into());
+        }
+    }
+
+    fn start_device(&mut self, serial: String) {
+        self.add_picker_open = false;
+        self.send(CommandMsg::Start(serial));
+    }
+
+    fn chrome_height_for(&self, serials: &[String]) -> f32 {
+        let mut h = TITLEBAR_HEIGHT + FOOTER_HEIGHT;
+        if !serials.is_empty() {
+            h += QUALITY_BAR_HEIGHT;
+        }
+        if serials
+            .iter()
+            .any(|s| self.panes.get(s).map(|p| p.ime_open).unwrap_or(false))
+        {
+            h += IME_DRAWER_HEIGHT;
+        }
+        h
+    }
+
+    fn target_window_size(
+        &self,
+        serials: &[String],
+        window: &Window,
+        cx: &App,
+    ) -> Option<(f32, f32)> {
+        if serials.is_empty() {
+            return Some(Self::empty_window_size(cx));
+        }
+        let panes: Vec<(u32, u32)> = serials
+            .iter()
+            .filter_map(|s| self.panes.get(s).map(|p| (p.frame_w, p.frame_h)))
+            .collect();
+        if panes.len() != serials.len() || panes.iter().any(|(w, h)| *w == 0 || *h == 0) {
+            return None;
+        }
+        let chrome_h = self.chrome_height_for(serials);
+        let display_size = cx
+            .primary_display()
+            .map(|d| d.bounds().size)
+            .unwrap_or(size(px(1440.), px(900.)));
+        let max_w = (f32::from(display_size.width) * 0.92).max(520.0);
+        let max_h = (f32::from(display_size.height) * 0.88).max(540.0);
+
+        let cur = window.viewport_size();
+        let any_landscape = panes.iter().any(|(w, h)| *w as f32 / *h as f32 > 1.0);
+
+        let mut target_h =
+            f32::from(cur.height).clamp(if any_landscape { 420.0 } else { 520.0 }, max_h);
+        if any_landscape && target_h > max_h * 0.68 {
+            target_h = (max_h * 0.64).max(460.0);
+        }
+        let mut video_h = (target_h - chrome_h).max(240.0);
+        let rails = RAIL_WIDTH * panes.len() as f32;
+        let mut target_w = panes
+            .iter()
+            .map(|(w, h)| video_h * (*w as f32 / *h as f32))
+            .sum::<f32>()
+            + rails;
+
+        if target_w > max_w {
+            target_w = max_w.floor();
+            let video_budget = (target_w - rails).max(160.0);
+            let aspect_sum: f32 = panes.iter().map(|(w, h)| *w as f32 / *h as f32).sum();
+            video_h = (video_budget / aspect_sum.max(0.1)).max(240.0);
+            target_h = (video_h + chrome_h).round().clamp(360.0, max_h);
+        }
+        let min_w = (280.0 * panes.len() as f32).max(320.0);
+        target_w = target_w.max(min_w);
+        Some((target_w, target_h))
+    }
+
+    fn empty_window_size(cx: &App) -> (f32, f32) {
+        let display = cx.primary_display();
+        let height = display
+            .map(|d| (f32::from(d.bounds().size.height) * 0.78).clamp(640.0, 880.0))
+            .unwrap_or(800.0);
+        let video_h = (height - TITLEBAR_HEIGHT - FOOTER_HEIGHT).max(400.0);
+        let width = (video_h * 0.45 + RAIL_WIDTH).clamp(360.0, 520.0);
+        (width, height)
+    }
+
+    fn fit_window_to_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_layout.is_some() || self.layout_request.is_some() {
+            return;
+        }
+        if let Some((target_w, target_h)) = self.target_window_size(&self.layout_serials, window, cx)
+        {
+            window.resize(size(px(target_w), px(target_h)));
+        }
+    }
+
+    fn lock_layout_widths(&mut self, window: &Window) {
+        self.locked_pane_widths.clear();
+        let viewport_w = f32::from(window.viewport_size().width);
+        let fallback = if self.layout_serials.is_empty() {
+            viewport_w
+        } else {
+            (viewport_w / self.layout_serials.len() as f32).max(1.0)
+        };
+        for serial in &self.layout_serials {
+            let width = self
+                .panes
+                .get(serial)
+                .map(|p| p.pane_width)
+                .filter(|w| *w > 1.0)
+                .unwrap_or(fallback);
+            self.locked_pane_widths.insert(serial.clone(), width);
+        }
+    }
+
+    fn viewport_matches(window: &Window, target_w: f32, target_h: f32) -> bool {
+        let cur = window.viewport_size();
+        (f32::from(cur.width) - target_w).abs() <= 8.0
+            && (f32::from(cur.height) - target_h).abs() <= 8.0
+    }
+
+    fn commit_pending_layout(&mut self) {
+        if let Some(pending) = self.pending_layout.take() {
+            self.layout_serials = pending.serials;
+            if self.layout_serials.is_empty() {
+                self.finish_closed_panes();
+            } else if self
+                .focused_serial
+                .as_ref()
+                .map(|s| !self.layout_serials.iter().any(|layout| layout == s))
+                .unwrap_or(true)
+            {
+                self.focused_serial = self.layout_serials.last().cloned();
+            }
+            if let Some(serial) = self.focused_serial.clone() {
+                self.pending_focus_video = Some(serial);
+            }
+        }
+        self.locked_pane_widths.clear();
+        self.layout_request = None;
+    }
+
+    fn sync_layout_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_viewport_w = f32::from(window.viewport_size().width);
+        if let Some(pending) = &self.pending_layout {
+            if Self::viewport_matches(window, pending.target_w, pending.target_h) {
+                self.commit_pending_layout();
+            } else {
+                window.resize(size(px(pending.target_w), px(pending.target_h)));
+                return;
+            }
+        }
+
+        let Some(target) = self.layout_request.clone() else {
+            return;
+        };
+        let Some((target_w, target_h)) = self.target_window_size(&target, window, cx) else {
+            return;
+        };
+        if target == self.layout_serials && Self::viewport_matches(window, target_w, target_h) {
+            self.layout_request = None;
+            self.locked_pane_widths.clear();
+            return;
+        }
+
+        if self.locked_pane_widths.is_empty() {
+            self.lock_layout_widths(window);
+        }
+        window.resize(size(px(target_w), px(target_h)));
+        self.pending_layout = Some(PendingLayout {
+            serials: target,
+            target_w,
+            target_h,
+        });
+        self.layout_request = None;
+
+        if Self::viewport_matches(window, target_w, target_h) {
+            self.commit_pending_layout();
+        }
+    }
+
+    fn pane_at_video(&self, pos: Point<Pixels>) -> Option<String> {
+        for serial in &self.layout_serials {
+            if let Some(pane) = self.panes.get(serial) {
+                if pane.video_bounds.contains(&pos) {
+                    return Some(serial.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn sync_pointer_hover(&mut self, pos: Point<Pixels>) {
+        let hover_serial = self.pane_at_video(pos);
+        for serial in self.layout_serials.clone() {
+            if let Some(pane) = self.panes.get_mut(&serial) {
+                if !pane.crosshair_enabled {
+                    continue;
+                }
+                if hover_serial.as_deref() == Some(serial.as_str()) {
+                    pane.pointer.set_hover(pane.hover_norm(pos));
+                } else if !pane.dragging {
+                    pane.pointer.set_hover(None);
+                }
+            }
+        }
+        self.sync_system_cursor();
+    }
+
+    fn any_crosshair(&self) -> bool {
+        self.panes.values().any(|p| p.crosshair_enabled)
+    }
+
+    fn sync_system_cursor(&mut self) {
+        let hide = self.panes.values().any(|pane| {
+            pane.crosshair_enabled && pane.pointer.snapshot(Instant::now()).is_some()
+        });
+        self.set_system_cursor_hidden(hide);
+    }
+
+    fn set_system_cursor_hidden(&mut self, hidden: bool) {
+        if self.cursor_hidden == hidden {
+            return;
+        }
+        if hidden {
+            NSCursor::hide();
+        } else {
+            NSCursor::unhide();
+        }
+        self.cursor_hidden = hidden;
+    }
+
+    fn send_touch(
+        &self,
+        serial: &str,
+        action: u8,
+        pos: Point<Pixels>,
+        pressure: f32,
+        allow_outside: bool,
+    ) -> bool {
+        let Some(pane) = self.panes.get(serial) else {
+            return false;
+        };
+        if let Some((x, y)) = pane.map_point(pos, allow_outside) {
+            self.send_to(
+                serial,
+                InputEvent::Touch {
+                    action,
+                    x,
+                    y,
+                    width: pane.frame_w as u16,
+                    height: pane.frame_h as u16,
+                    pressure,
+                },
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release_active_inputs(&mut self, pos: Option<Point<Pixels>>) {
+        self.vol_hold = None;
+        if let Some(serial) = self.dragging_serial.clone() {
+            if let Some(pane) = self.panes.get_mut(&serial) {
+                pane.dragging = false;
+            }
+            self.dragging_serial = None;
+            if let Some(pos) = pos {
+                self.send_touch(&serial, ACTION_UP, pos, 0.0, true);
+            }
+        }
+        if self.any_crosshair() {
+            for pane in self.panes.values() {
+                if pane.crosshair_enabled {
+                    pane.pointer.release();
+                }
+            }
+            if let Some(pos) = pos {
+                self.sync_pointer_hover(pos);
+            } else {
+                self.sync_system_cursor();
+            }
+        } else {
+            self.set_system_cursor_hidden(false);
+        }
+    }
+
+    fn toggle_crosshair(&mut self, serial: &str, window: &Window) {
+        let Some(pane) = self.panes.get_mut(serial) else {
+            return;
+        };
+        let next = !pane.crosshair_enabled;
+        pane.crosshair_enabled = next;
+        pane.pointer.set_enabled(next);
+        let recording = pane.recording;
+        let record_with_overlay = pane.record_with_overlay;
+        if next {
+            self.sync_pointer_hover(window.mouse_position());
+        } else {
+            pane.pointer.set_hover(None);
+            self.sync_system_cursor();
+        }
+        self.prefs.set_device_crosshair(serial, next);
+        let _ = self.prefs.save_device_crosshair(serial);
+        if next && recording && !record_with_overlay {
+            self.show_toast("录屏中开启标识仅预览显示，下次录屏会录入准星", false);
+        }
+    }
+
+    fn toggle_stay_awake(&mut self, serial: &str) {
+        let Some(pane) = self.panes.get(serial) else {
+            return;
+        };
+        if !matches!(pane.platform, Platform::Android | Platform::Harmony) {
+            self.show_toast("仅 Android 和 HarmonyOS 支持永不熄屏", false);
+            return;
+        }
+        let enabled = !pane.stay_awake;
+        if let Some(pane) = self.panes.get_mut(serial) {
+            pane.stay_awake = enabled;
+        }
+        self.prefs.set_device_stay_awake(serial, enabled);
+        self.send(CommandMsg::SetStayAwake {
+            serial: serial.to_string(),
+            enabled,
+        });
+    }
+
+    fn toggle_display_power(&mut self, serial: &str) {
+        let Some(pane) = self.panes.get(serial) else {
+            return;
+        };
+        if matches!(pane.platform, Platform::Harmony) {
+            self.show_toast("HarmonyOS 系统限制，无法在关闭物理屏幕后继续投屏", false);
+            return;
+        }
+        if !matches!(pane.platform, Platform::Android) {
+            self.show_toast("仅 Android 支持开关物理屏幕", false);
+            return;
+        }
+        let on = !pane.display_on;
+        let stay_awake = pane.stay_awake;
+        if let Some(pane) = self.panes.get_mut(serial) {
+            pane.display_on = on;
+        }
+        self.prefs.set_device_display_on(serial, on);
+        if !on && !stay_awake {
+            if let Some(pane) = self.panes.get_mut(serial) {
+                pane.stay_awake = true;
+            }
+            self.prefs.set_device_stay_awake(serial, true);
+        }
+        self.send(CommandMsg::SetDisplayPower {
+            serial: serial.to_string(),
+            on,
+        });
+    }
+
+    fn start_or_stop_record(&mut self, serial: &str) {
+        let Some(pane) = self.panes.get_mut(serial) else {
+            return;
+        };
+        if pane.recording {
+            self.send(CommandMsg::StopRecord(serial.to_string()));
+        } else {
+            pane.record_with_overlay = pane.crosshair_enabled;
+            self.send(CommandMsg::StartRecord(serial.to_string()));
+        }
+    }
+
+    fn on_video_key(
+        &mut self,
+        serial: &str,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane) = self.panes.get(serial) {
+            if pane.input.read(cx).focus_handle.is_focused(window) {
+                return;
+            }
+        }
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        if keymap::is_system_key(key, mods.platform, mods.control) {
+            return;
+        }
+        if mods.platform {
+            return;
+        }
+        if let Some(code) = keymap::android_keycode(key) {
+            self.send_to(
+                serial,
+                InputEvent::Key {
+                    action: control::ACTION_DOWN,
+                    keycode: code,
+                },
+            );
+            self.send_to(
+                serial,
+                InputEvent::Key {
+                    action: control::ACTION_UP,
+                    keycode: code,
+                },
+            );
+        } else if let Some(ch) = &event.keystroke.key_char {
+            if ch.is_ascii() {
+                self.send_to(serial, InputEvent::Text(ch.clone()));
+            }
+        }
+    }
+
+    fn commit_text(&mut self, serial: &str, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        self.send_to(serial, InputEvent::Paste(text.clone()));
+        let platform = self.panes.get(serial).map(|p| p.platform);
+        if matches!(platform, Some(Platform::Ios)) {
+            if text.is_ascii() {
+                self.show_toast("已发送到 iPhone", false);
+            } else {
+                self.show_toast("iOS 暂不支持直接粘贴中文，请在手机上粘贴", false);
+            }
+        } else {
+            self.show_toast("已发送到手机", false);
+        }
+    }
+
+    fn send_input_text(&mut self, serial: &str, cx: &mut Context<Self>) {
+        let Some(input) = self.panes.get(serial).map(|p| p.input.clone()) else {
+            return;
+        };
+        let text = input.update(cx, |input, cx| input.take_committed(cx));
+        self.commit_text(serial, text);
+    }
+
+    fn toggle_ime(&mut self, serial: &str) {
+        let Some(pane) = self.panes.get_mut(serial) else {
+            return;
+        };
+        pane.ime_open = !pane.ime_open;
+        if pane.ime_open {
+            self.pending_focus_ime = Some(serial.to_string());
+        } else {
+            self.pending_focus_video = Some(serial.to_string());
+        }
+        self.focused_serial = Some(serial.to_string());
+    }
+
+    fn schedule_pick_adb(window: &Window, cx: &mut Context<Self>) {
+        // NSOpenPanel runs a modal loop that still drains the main queue.
+        // Open it only after the current GPUI borrow is released, and do not
+        // hold an App borrow while the panel is up.
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            let Some(path) = rfd::FileDialog::new().pick_file() else {
+                return;
+            };
+            let _ = this.update_in(cx, move |this, _, cx| {
+                this.send(CommandMsg::PickAdb(path));
+                this.error.clear();
+                this.show_toast("已记住 adb 路径", false);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_pick_hdc(window: &Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            let Some(path) = rfd::FileDialog::new().pick_file() else {
+                return;
+            };
+            let _ = this.update_in(cx, move |this, _, cx| {
+                this.send(CommandMsg::PickHdc(path));
+                this.error.clear();
+                this.show_toast("已记住 hdc 路径", false);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn focused_serial_or_first(&self) -> Option<String> {
+        self.focused_serial
+            .clone()
+            .or_else(|| self.layout_serials.first().cloned())
+    }
+}
+
+impl Focusable for DevicitApp {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        if let Some(pane) = self.focused_pane() {
+            pane.video_focus.clone()
+        } else {
+            self.focus_handle.clone()
+        }
+    }
+}
+
+impl Render for DevicitApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_layout_transition(window, cx);
+        if self.pending_fit {
+            self.pending_fit = false;
+            self.fit_window_to_video(window, cx);
+        }
+        if let Some(serial) = self.pending_focus_ime.clone() {
+            self.pending_focus_ime = None;
+            if let Some(pane) = self.panes.get(&serial) {
+                let focus = pane.input.read(cx).focus_handle.clone();
+                window.focus(&focus, cx);
+            }
+        } else if let Some(serial) = self.pending_focus_video.clone() {
+            self.pending_focus_video = None;
+            if let Some(pane) = self.panes.get(&serial) {
+                window.focus(&pane.video_focus, cx);
+            }
+        }
+
+        window.set_window_title("Devicit");
+        if window.is_window_active() {
+            self.sync_system_cursor();
+        } else {
+            self.set_system_cursor_hidden(false);
+        }
+
+        div()
+            .id("devicit-root")
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(theme::bg_canvas())
+            .text_color(theme::text_primary())
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some(serial) = this.dragging_serial.clone() {
+                    this.send_touch(&serial, ACTION_MOVE, ev.position, 1.0, true);
+                }
+                if this.any_crosshair() {
+                    this.sync_pointer_hover(ev.position);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, _| {
+                    this.release_active_inputs(Some(ev.position));
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, _| {
+                    this.release_active_inputs(Some(ev.position));
+                }),
+            )
+            .on_action(cx.listener(|this, _: &About, _, cx| {
+                this.show_toast(
+                    "devicit · scrcpy-server v5.2 (Apache-2.0) · idevice (MIT) · HOScrcpy",
+                    false,
+                );
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_this, _: &PickAdb, window, cx| {
+                Self::schedule_pick_adb(window, cx);
+            }))
+            .on_action(cx.listener(|_this, _: &PickHdc, window, cx| {
+                Self::schedule_pick_hdc(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleIme, _, cx| {
+                if let Some(serial) = this.focused_serial_or_first() {
+                    this.toggle_ime(&serial);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FitAspect, window, cx| {
+                this.fit_window_to_video(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRecord, _, _| {
+                if let Some(serial) = this.focused_serial_or_first() {
+                    this.start_or_stop_record(&serial);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCrosshair, window, cx| {
+                if let Some(serial) = this.focused_serial_or_first() {
+                    this.toggle_crosshair(&serial, window);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Back, _, _| {
+                if let Some(serial) = this.focused_serial_or_first() {
+                    this.send_to(&serial, InputEvent::Back);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Home, _, _| {
+                if let Some(serial) = this.focused_serial_or_first() {
+                    this.send_to(&serial, InputEvent::KeyClick(KEYCODE_HOME));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Recents, _, _| {
+                if let Some(serial) = this.focused_serial_or_first() {
+                    this.send_to(&serial, InputEvent::Recents);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Power, _, _| {
+                if let Some(serial) = this.focused_serial_or_first() {
+                    this.send_to(&serial, InputEvent::KeyClick(control::KEYCODE_POWER));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &VolUp, _, _| {
+                if let Some(serial) = this.focused_serial_or_first() {
+                    this.send_to(&serial, InputEvent::KeyClick(control::KEYCODE_VOLUME_UP));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &VolDown, _, _| {
+                if let Some(serial) = this.focused_serial_or_first() {
+                    this.send_to(
+                        &serial,
+                        InputEvent::KeyClick(control::KEYCODE_VOLUME_DOWN),
+                    );
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleStayAwake, _, cx| {
+                if let Some(serial) = this.focused_serial_or_first() {
+                    this.toggle_stay_awake(&serial);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDisplayPower, _, cx| {
+                if let Some(serial) = this.focused_serial_or_first() {
+                    this.toggle_display_power(&serial);
+                    cx.notify();
+                }
+            }))
+            .child(self.titlebar(cx))
+            .child(self.workspace(window, cx))
+            .when(self.layout_serials.is_empty(), |el| el.child(self.footer(cx)))
+            .when(self.add_picker_open, |el| el.child(self.add_picker(cx)))
+    }
+}
+
+impl DevicitApp {
+    fn titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let recording = self.panes.values().any(|p| p.recording);
+        let connected = !self.layout_serials.is_empty() || !self.panes.is_empty();
+        let show_plus = !self.hidden_ready_devices().is_empty();
+        let dot_color = if recording {
+            theme::danger_solid()
+        } else if connected {
+            theme::success()
+        } else if !self.error.is_empty() {
+            theme::warning()
+        } else {
+            theme::text_muted()
+        };
+
+        div()
+            .h(px(TITLEBAR_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .pr(px(10.))
+            .bg(theme::bg_chrome())
+            .border_b_1()
+            .border_color(theme::border_subtle())
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .pl(px(TRAFFIC_LIGHTS_WIDTH))
+                    .pr(px(8.))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .w(px(7.))
+                            .h(px(7.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(dot_color),
+                    )
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_primary())
+                            .child("Devicit"),
+                    ),
+            )
+            .when(show_plus, |el| {
+                el.child(
+                    div()
+                        .id("tab-add")
+                        .w(px(24.))
+                        .h(px(24.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .bg(theme::bg_surface())
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .tooltip(Tooltip::build("添加设备", None))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.add_picker_open = !this.add_picker_open;
+                            cx.notify();
+                        }))
+                        .child(
+                            svg()
+                                .data(icons::PLUS)
+                                .size(px(13.))
+                                .text_color(theme::text_secondary()),
+                        ),
+                )
+            })
+    }
+
+    fn device_identity(&self, serial: &str) -> impl IntoElement {
+        let pane = self.panes.get(serial);
+        let name = pane
+            .map(|p| p.device_name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| serial.to_string());
+        let platform = pane.map(|p| p.platform).unwrap_or(Platform::Android);
+        let recording = pane.map(|p| p.recording).unwrap_or(false);
+        let platform_icon = match platform {
+            Platform::Android => icons::ANDROID,
+            Platform::Ios => icons::IOS,
+            Platform::Harmony => icons::HARMONY,
+        };
+
+        div()
+            .max_w_full()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                svg()
+                    .data(platform_icon)
+                    .size(px(14.))
+                    .flex_shrink_0()
+                    .text_color(if recording {
+                        theme::danger()
+                    } else {
+                        theme::text_secondary()
+                    }),
+            )
+            .child(
+                div()
+                    .max_w(px(180.))
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(theme::text_primary())
+                    .child(name),
+            )
+    }
+
+    fn workspace(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.layout_serials.is_empty() {
+            return self.empty_state(cx).into_any_element();
+        }
+
+        let serials = self.layout_serials.clone();
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .children(serials.into_iter().enumerate().map(|(idx, serial)| {
+                self.pane_view(&serial, idx > 0, window, cx)
+                    .into_any_element()
+            }))
+            .into_any_element()
+    }
+
+    fn add_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let devices = self.hidden_ready_devices();
+        div()
+            .id("add-picker")
+            .absolute()
+            .top(px(TITLEBAR_HEIGHT + 6.))
+            .right(px(10.))
+            .w(px(260.))
+            .p(px(8.))
+            .rounded(px(10.))
+            .bg(theme::bg_elevated())
+            .border_1()
+            .border_color(theme::border_strong())
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .px(px(4.))
+                    .text_size(px(11.))
+                    .text_color(theme::text_muted())
+                    .child("选择要展示的设备"),
+            )
+            .children(devices.into_iter().map(|d| {
+                let serial = d.serial.clone();
+                div()
+                    .id(SharedString::from(format!("add-{}", serial)))
+                    .px(px(8.))
+                    .py(px(7.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_device(serial.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(theme::text_primary())
+                            .child(format!("{} · {}", d.platform.label(), d.name)),
+                    )
+            }))
+    }
+
+    fn pane_view(
+        &mut self,
+        serial: &str,
+        split: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let serial_owned = serial.to_string();
+        let ime_open = self.panes.get(serial).map(|p| p.ime_open).unwrap_or(false);
+        let focused = self.focused_serial.as_deref() == Some(serial);
+        let locked_width = self.locked_pane_widths.get(serial).copied();
+
+        div()
+            .id(SharedString::from(format!("pane-{serial}")))
+            .when(locked_width.is_some(), |el| {
+                let width = locked_width.unwrap_or(0.0);
+                el.w(px(width))
+                    .min_w(px(width))
+                    .max_w(px(width))
+                    .flex_none()
+                    .flex_shrink_0()
+            })
+            .when(locked_width.is_none(), |el| el.flex_1().min_w_0())
+            .h_full()
+            .flex()
+            .flex_col()
+            .relative()
+            .when(split, |el| {
+                el.border_l_1().border_color(theme::border_subtle())
+            })
+            .when(focused && self.layout_serials.len() > 1, |el| {
+                el.bg(theme::bg_canvas())
+            })
+            .child(self.device_chrome_bar(&serial_owned, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(self.video_stage(&serial_owned, window, cx))
+                            .when(ime_open, |el| {
+                                el.child(self.ime_drawer(&serial_owned, cx))
+                            }),
+                    )
+                    .child(self.side_rail(&serial_owned, cx)),
+            )
+            .child(self.pane_footer(&serial_owned, cx))
+    }
+
+    fn device_chrome_bar(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let serial_focus = serial.to_string();
+        let serial_hide = serial.to_string();
+        div()
+            .id(SharedString::from(format!("tab-{serial}")))
+            .h(px(QUALITY_BAR_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .bg(theme::bg_chrome())
+            .border_b_1()
+            .border_color(theme::border_subtle())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.focused_serial = Some(serial_focus.clone());
+                if let Some(pane) = this.panes.get(&serial_focus) {
+                    window.focus(&pane.video_focus, cx);
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .child(self.device_identity(serial)),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("tab-close-{serial}")))
+                    .w(px(20.))
+                    .h(px(20.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .bg(theme::bg_surface())
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.hide_pane(&serial_hide);
+                        cx.notify();
+                    }))
+                    .child(
+                        svg()
+                            .data(icons::CLOSE)
+                            .size(px(10.))
+                            .text_color(theme::text_muted()),
+                    ),
+            )
+    }
+
+    fn quality_segmented(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let pane = self.panes.get(serial);
+        let locked = pane.map(|p| p.recording).unwrap_or(false);
+        let selected_preset = pane
+            .map(|p| p.quality_selected)
+            .unwrap_or(QualityPreset::Balanced);
+        let serial_owned = serial.to_string();
+        let presets = [
+            QualityPreset::Smooth,
+            QualityPreset::Balanced,
+            QualityPreset::Native,
+        ];
+        div()
+            .id(SharedString::from(format!("quality-{serial}")))
+            .flex_shrink_0()
+            .p(px(2.))
+            .rounded(px(7.))
+            .bg(theme::bg_track())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .when(locked, |el| {
+                el.opacity(0.48)
+                    .tooltip(Tooltip::build("录屏中不可切换清晰度", None))
+            })
+            .children(presets.into_iter().map(|preset| {
+                let selected = selected_preset == preset;
+                let serial_click = serial_owned.clone();
+                div()
+                    .id(SharedString::from(format!(
+                        "q-{}-{}",
+                        serial_owned,
+                        preset.label()
+                    )))
+                    .px(px(8.))
+                    .h(px(21.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.))
+                    .border_1()
+                    .when(selected, |el| {
+                        el.bg(theme::bg_elevated())
+                            .border_color(theme::border_strong())
+                            .text_color(theme::text_primary())
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!selected, |el| {
+                        el.border_color(rgba(0x00000000))
+                            .text_color(theme::text_secondary())
+                            .when(!locked, |el| {
+                                el.hover(|s| {
+                                    s.text_color(theme::text_primary()).bg(rgba(0xffffff0a))
+                                })
+                            })
+                    })
+                    .when(!locked, |el| {
+                        el.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                if this
+                                    .panes
+                                    .get(&serial_click)
+                                    .map(|p| p.quality_selected != preset)
+                                    .unwrap_or(false)
+                                {
+                                    this.send(CommandMsg::SetQuality {
+                                        serial: serial_click.clone(),
+                                        preset,
+                                    });
+                                }
+                            }))
+                    })
+                    .child(preset.label())
+            }))
+    }
+
+    fn video_stage(
+        &mut self,
+        serial: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let serial_owned = serial.to_string();
+        let pane = self.panes.get(serial);
+        let frame = pane.and_then(|p| p.frame.clone());
+        let video_focus = pane
+            .map(|p| p.video_focus.clone())
+            .unwrap_or_else(|| self.focus_handle.clone());
+        let crosshair_enabled = pane.map(|p| p.crosshair_enabled).unwrap_or(false);
+        let input_focused = pane
+            .map(|p| p.input.read(cx).focus_handle.is_focused(window))
+            .unwrap_or(false);
+        let serial_keys = serial_owned.clone();
+        let serial_down = serial_owned.clone();
+        let serial_exit = serial_owned.clone();
+        let serial_right = serial_owned.clone();
+        let serial_mid = serial_owned.clone();
+        let serial_scroll = serial_owned.clone();
+        let serial_bounds = serial_owned.clone();
+
+        div()
+            .id(SharedString::from(format!("video-{serial}")))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .relative()
+            .bg(theme::bg_canvas())
+            .track_focus(&video_focus)
+            .when(!input_focused, |el| {
+                el.on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                    this.focused_serial = Some(serial_keys.clone());
+                    this.on_video_key(&serial_keys, ev, window, cx);
+                }))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.focused_serial = Some(serial_down.clone());
+                    if let Some(pane) = this.panes.get(&serial_down) {
+                        window.focus(&pane.video_focus, cx);
+                    }
+                    this.sync_pointer_hover(ev.position);
+                    if this.send_touch(&serial_down, ACTION_DOWN, ev.position, 1.0, false) {
+                        if let Some(pane) = this.panes.get_mut(&serial_down) {
+                            pane.dragging = true;
+                            if pane.crosshair_enabled {
+                                pane.pointer.press();
+                            }
+                        }
+                        this.dragging_serial = Some(serial_down.clone());
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_exit(cx.listener(move |this, _, _, cx| {
+                if let Some(pane) = this.panes.get_mut(&serial_exit) {
+                    if pane.crosshair_enabled && !pane.dragging {
+                        pane.pointer.set_hover(None);
+                        this.sync_system_cursor();
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.focused_serial = Some(serial_right.clone());
+                    if let Some(pane) = this.panes.get(&serial_right) {
+                        window.focus(&pane.video_focus, cx);
+                        if pane.map_point(ev.position, false).is_some() {
+                            this.send_to(&serial_right, InputEvent::Back);
+                        }
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.focused_serial = Some(serial_mid.clone());
+                    if let Some(pane) = this.panes.get(&serial_mid) {
+                        window.focus(&pane.video_focus, cx);
+                        if pane.map_point(ev.position, false).is_some() {
+                            this.send_to(&serial_mid, InputEvent::KeyClick(KEYCODE_HOME));
+                        }
+                    }
+                }),
+            )
+            .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, _| {
+                this.focused_serial = Some(serial_scroll.clone());
+                if let Some(pane) = this.panes.get(&serial_scroll) {
+                    if let Some((x, y)) = pane.map_point(ev.position, false) {
+                        let delta = ev.delta.pixel_delta(px(16.));
+                        this.send_to(
+                            &serial_scroll,
+                            InputEvent::Scroll {
+                                x,
+                                y,
+                                width: pane.frame_w as u16,
+                                height: pane.frame_h as u16,
+                                h: f32::from(delta.x) / 16.0,
+                                v: f32::from(delta.y) / 16.0,
+                            },
+                        );
+                    }
+                }
+            }))
+            .child(
+                gpui::canvas(|_, _, _| (), {
+                    let entity = cx.entity();
+                    move |bounds, _, _, cx| {
+                        entity.update(cx, |this, _| {
+                            if let Some(pane) = this.panes.get_mut(&serial_bounds) {
+                                pane.video_bounds = bounds;
+                                pane.pane_width = f32::from(bounds.size.width) + RAIL_WIDTH;
+                            }
+                        });
+                    }
+                })
+                .absolute()
+                .size_full(),
+            )
+            .when_some(frame, |el, buffer| {
+                el.child(gpui::surface(buffer.0).size_full())
+            })
+            .when(frame_missing(self, serial), |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .text_color(theme::text_muted())
+                        .child("正在等待画面帧…"),
+                )
+            })
+            .when(crosshair_enabled, |el| {
+                el.child(self.crosshair_overlay(serial, cx))
+            })
+    }
+
+    fn crosshair_overlay(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let snapshot = self
+            .panes
+            .get(serial)
+            .map(|p| p.pointer.snapshot(Instant::now()))
+            .unwrap_or(None);
+        let video_bounds = self
+            .panes
+            .get(serial)
+            .and_then(|p| p.rendered_video_bounds());
+        canvas(|_, _, _| (), {
+            let _ = cx.entity();
+            move |_, _, window, _| {
+                let (Some(snapshot), Some(bounds)) = (snapshot, video_bounds) else {
+                    return;
+                };
+                paint_crosshair(window, bounds, snapshot);
+            }
+        })
+        .absolute()
+        .size_full()
+    }
+
+    fn ime_drawer(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let serial_send = serial.to_string();
+        let serial_close = serial.to_string();
+        let input = self.panes.get(serial).map(|p| p.input.clone());
+        div()
+            .h(px(IME_DRAWER_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(8.))
+            .bg(theme::bg_surface())
+            .border_t_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .when_some(input, |el, input| el.child(input))
+            .child(
+                div()
+                    .id(SharedString::from(format!("ime-send-{serial}")))
+                    .h(px(30.))
+                    .px(px(10.))
+                    .flex_shrink_0()
+                    .rounded(px(7.))
+                    .bg(theme::accent())
+                    .hover(|s| s.bg(theme::accent_hover()))
+                    .text_color(theme::text_primary())
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .tooltip(Tooltip::build("发送到手机", Some("↵")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.send_input_text(&serial_send, cx);
+                    }))
+                    .child(
+                        svg()
+                            .data(icons::SEND)
+                            .size(px(13.))
+                            .text_color(theme::text_primary()),
+                    )
+                    .child("发送"),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("ime-close-{serial}")))
+                    .w(px(26.))
+                    .h(px(26.))
+                    .flex_shrink_0()
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(theme::text_muted())
+                    .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                    .cursor_pointer()
+                    .tooltip(Tooltip::build("收起输入栏", Some("Esc")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(pane) = this.panes.get_mut(&serial_close) {
+                            pane.ime_open = false;
+                        }
+                        this.pending_focus_video = Some(serial_close.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        svg()
+                            .data(icons::CLOSE)
+                            .size(px(14.))
+                            .text_color(theme::text_muted()),
+                    ),
+            )
+    }
+
+    fn side_rail(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let rail_divider = || {
+            div()
+                .w(px(22.))
+                .h(px(1.))
+                .my(px(3.))
+                .bg(theme::border_subtle())
+        };
+        let serial_power = serial.to_string();
+        let serial_back = serial.to_string();
+        let serial_home = serial.to_string();
+        let serial_recents = serial.to_string();
+        let android = self
+            .panes
+            .get(serial)
+            .map(|p| matches!(p.platform, Platform::Android))
+            .unwrap_or(false);
+        let harmony = self
+            .panes
+            .get(serial)
+            .map(|p| matches!(p.platform, Platform::Harmony))
+            .unwrap_or(false);
+
+        div()
+            .w(px(RAIL_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .py(px(8.))
+            .bg(theme::bg_rail())
+            .border_l_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.))
+            .child(self.rail_record_btn(serial, cx))
+            .child(self.rail_crosshair_btn(serial, cx))
+            .child(self.rail_ime_btn(serial, cx))
+            .child(rail_divider())
+            .when(android || harmony, |el| {
+                el.child(self.rail_stay_awake_btn(serial, cx))
+            })
+            .when(android, |el| {
+                el.child(self.rail_display_power_btn(serial, cx))
+            })
+            .child(self.rail_icon_btn(
+                SharedString::from(format!("rail-power-{serial}")),
+                icons::POWER,
+                "电源键",
+                Some("⌘⇧P"),
+                cx,
+                move |this, _, _, _| {
+                    this.focused_serial = Some(serial_power.clone());
+                    this.send_to(&serial_power, InputEvent::KeyClick(control::KEYCODE_POWER));
+                },
+            ))
+            .child(self.rail_vol_btn(
+                serial,
+                SharedString::from(format!("rail-vol-up-{serial}")),
+                icons::VOLUME_UP,
+                "音量+",
+                Some("⌘⇧↑"),
+                control::KEYCODE_VOLUME_UP,
+                cx,
+            ))
+            .child(self.rail_vol_btn(
+                serial,
+                SharedString::from(format!("rail-vol-down-{serial}")),
+                icons::VOLUME_DOWN,
+                "音量-",
+                Some("⌘⇧↓"),
+                control::KEYCODE_VOLUME_DOWN,
+                cx,
+            ))
+            .child(rail_divider())
+            .child(self.rail_icon_btn(
+                SharedString::from(format!("rail-back-{serial}")),
+                icons::BACK,
+                "返回（右键）",
+                Some("⌘⇧B"),
+                cx,
+                move |this, _, _, _| {
+                    this.focused_serial = Some(serial_back.clone());
+                    this.send_to(&serial_back, InputEvent::Back);
+                },
+            ))
+            .child(self.rail_icon_btn(
+                SharedString::from(format!("rail-home-{serial}")),
+                icons::HOME,
+                "主屏幕（中键）",
+                Some("⌘⇧H"),
+                cx,
+                move |this, _, _, _| {
+                    this.focused_serial = Some(serial_home.clone());
+                    this.send_to(&serial_home, InputEvent::KeyClick(KEYCODE_HOME));
+                },
+            ))
+            .child(self.rail_icon_btn(
+                SharedString::from(format!("rail-recents-{serial}")),
+                icons::RECENTS,
+                "多任务",
+                Some("⌘⇧S"),
+                cx,
+                move |this, _, _, _| {
+                    this.focused_serial = Some(serial_recents.clone());
+                    this.send_to(&serial_recents, InputEvent::Recents);
+                },
+            ))
+            .child(div().flex_1())
+            .child(rail_divider())
+            .child(self.rail_icon_btn(
+                SharedString::from(format!("rail-fit-{serial}")),
+                icons::FIT_SCREEN,
+                "贴合画面比例",
+                Some("⌘0"),
+                cx,
+                |this, _, window, cx| {
+                    this.fit_window_to_video(window, cx);
+                },
+            ))
+    }
+
+    fn rail_record_btn(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let recording = self
+            .panes
+            .get(serial)
+            .map(|p| p.recording)
+            .unwrap_or(false);
+        let label = if recording {
+            "停止录屏"
+        } else {
+            "开始录屏"
+        };
+        let icon = if recording {
+            icons::STOP
+        } else {
+            icons::RECORD
+        };
+        let serial_owned = serial.to_string();
+
+        div()
+            .id(SharedString::from(format!("record-{serial}")))
+            .w(px(34.))
+            .h(px(34.))
+            .rounded(px(8.))
+            .border_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(recording, |el| {
+                el.bg(theme::danger_soft())
+                    .border_color(theme::danger_border())
+                    .text_color(theme::danger())
+                    .hover(|s| s.bg(rgba(0xef444438)))
+            })
+            .when(!recording, |el| {
+                el.border_color(rgba(0x00000000))
+                    .text_color(theme::text_secondary())
+                    .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                    .active(|s| s.bg(theme::bg_active()))
+            })
+            .tooltip(Tooltip::build(label, Some("⌘⇧R")))
+            .on_click(cx.listener(move |this, _, _, _| {
+                this.focused_serial = Some(serial_owned.clone());
+                this.start_or_stop_record(&serial_owned);
+            }))
+            .child(svg().data(icon).size(px(17.)).text_color(if recording {
+                theme::danger()
+            } else {
+                theme::text_secondary()
+            }))
+    }
+
+    fn rail_crosshair_btn(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = self
+            .panes
+            .get(serial)
+            .map(|p| p.crosshair_enabled)
+            .unwrap_or(false);
+        let label = if enabled {
+            "隐藏点击标识"
+        } else {
+            "显示点击标识"
+        };
+        let serial_owned = serial.to_string();
+
+        div()
+            .id(SharedString::from(format!("rail-crosshair-{serial}")))
+            .w(px(34.))
+            .h(px(34.))
+            .rounded(px(8.))
+            .border_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(enabled, |el| {
+                el.bg(theme::accent_soft())
+                    .border_color(theme::accent_border())
+                    .text_color(theme::accent())
+                    .hover(|s| s.bg(rgba(0x3b82f636)))
+            })
+            .when(!enabled, |el| {
+                el.border_color(rgba(0x00000000))
+                    .text_color(theme::text_secondary())
+                    .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                    .active(|s| s.bg(theme::bg_active()))
+            })
+            .tooltip(Tooltip::build(label, Some("⌘⇧X")))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.focused_serial = Some(serial_owned.clone());
+                this.toggle_crosshair(&serial_owned, window);
+                cx.notify();
+            }))
+            .child(
+                svg()
+                    .data(icons::CROSSHAIR)
+                    .size(px(17.))
+                    .text_color(if enabled {
+                        theme::accent()
+                    } else {
+                        theme::text_secondary()
+                    }),
+            )
+    }
+
+    fn rail_stay_awake_btn(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = self
+            .panes
+            .get(serial)
+            .map(|p| p.stay_awake)
+            .unwrap_or_else(|| self.prefs.stay_awake_for(serial));
+        let label = if enabled {
+            "关闭永不熄屏"
+        } else {
+            "开启永不熄屏"
+        };
+
+        div()
+            .id(SharedString::from(format!("rail-stay-awake-{serial}")))
+            .w(px(34.))
+            .h(px(34.))
+            .rounded(px(8.))
+            .border_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(enabled, |el| {
+                el.bg(theme::accent_soft())
+                    .border_color(theme::accent_border())
+                    .text_color(theme::accent())
+                    .hover(|s| s.bg(rgba(0x3b82f636)))
+            })
+            .when(!enabled, |el| {
+                el.border_color(rgba(0x00000000))
+                    .text_color(theme::text_secondary())
+                    .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                    .active(|s| s.bg(theme::bg_active()))
+            })
+            .tooltip(Tooltip::build(label, None))
+            .on_click(cx.listener({
+                let serial_owned = serial.to_string();
+                move |this, _, _, cx| {
+                    this.focused_serial = Some(serial_owned.clone());
+                    this.toggle_stay_awake(&serial_owned);
+                    cx.notify();
+                }
+            }))
+            .child(
+                svg()
+                    .data(icons::STAY_AWAKE)
+                    .size(px(17.))
+                    .text_color(if enabled {
+                        theme::accent()
+                    } else {
+                        theme::text_secondary()
+                    }),
+            )
+    }
+
+    fn rail_display_power_btn(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let display_on = self
+            .panes
+            .get(serial)
+            .map(|p| p.display_on)
+            .unwrap_or(true);
+        let label = if display_on {
+            "关闭物理屏幕"
+        } else {
+            "打开物理屏幕"
+        };
+        let icon = if display_on {
+            icons::SCREEN_ON
+        } else {
+            icons::SCREEN_OFF
+        };
+        let serial_owned = serial.to_string();
+
+        div()
+            .id(SharedString::from(format!("rail-display-power-{serial}")))
+            .w(px(34.))
+            .h(px(34.))
+            .rounded(px(8.))
+            .border_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(!display_on, |el| {
+                el.bg(theme::accent_soft())
+                    .border_color(theme::accent_border())
+                    .text_color(theme::accent())
+                    .hover(|s| s.bg(rgba(0x3b82f636)))
+            })
+            .when(display_on, |el| {
+                el.border_color(rgba(0x00000000))
+                    .text_color(theme::text_secondary())
+                    .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                    .active(|s| s.bg(theme::bg_active()))
+            })
+            .tooltip(Tooltip::build(label, None))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.focused_serial = Some(serial_owned.clone());
+                this.toggle_display_power(&serial_owned);
+                cx.notify();
+            }))
+            .child(svg().data(icon).size(px(17.)).text_color(if display_on {
+                theme::text_secondary()
+            } else {
+                theme::accent()
+            }))
+    }
+
+    fn rail_ime_btn(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.panes.get(serial).map(|p| p.ime_open).unwrap_or(false);
+        let label = if open {
+            "收起中文输入栏"
+        } else {
+            "中文输入栏"
+        };
+        let serial_owned = serial.to_string();
+
+        div()
+            .id(SharedString::from(format!("rail-ime-{serial}")))
+            .w(px(34.))
+            .h(px(34.))
+            .rounded(px(8.))
+            .border_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(open, |el| {
+                el.bg(theme::accent_soft())
+                    .border_color(theme::accent_border())
+                    .text_color(theme::accent())
+                    .hover(|s| s.bg(rgba(0x3b82f636)))
+            })
+            .when(!open, |el| {
+                el.border_color(rgba(0x00000000))
+                    .text_color(theme::text_secondary())
+                    .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                    .active(|s| s.bg(theme::bg_active()))
+            })
+            .tooltip(Tooltip::build(label, Some("⌘K")))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_ime(&serial_owned);
+                cx.notify();
+            }))
+            .child(
+                svg()
+                    .data(icons::KEYBOARD)
+                    .size(px(17.))
+                    .text_color(if open {
+                        theme::accent()
+                    } else {
+                        theme::text_secondary()
+                    }),
+            )
+    }
+
+    fn rail_icon_btn(
+        &self,
+        id: SharedString,
+        icon: &'static [u8],
+        label: &'static str,
+        shortcut: Option<&'static str>,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .w(px(34.))
+            .h(px(34.))
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(theme::text_secondary())
+            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+            .active(|s| s.bg(theme::bg_active()))
+            .cursor_pointer()
+            .tooltip(Tooltip::build(label, shortcut))
+            .on_click(cx.listener(f))
+            .child(
+                svg()
+                    .data(icon)
+                    .size(px(17.))
+                    .text_color(theme::text_secondary()),
+            )
+    }
+
+    fn rail_vol_btn(
+        &self,
+        serial: &str,
+        id: SharedString,
+        icon: &'static [u8],
+        label: &'static str,
+        shortcut: Option<&'static str>,
+        code: i32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let serial_owned = serial.to_string();
+        div()
+            .id(id)
+            .w(px(34.))
+            .h(px(34.))
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(theme::text_secondary())
+            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+            .active(|s| s.bg(theme::bg_active()))
+            .cursor_pointer()
+            .tooltip(Tooltip::build(label, shortcut))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, _| {
+                    this.focused_serial = Some(serial_owned.clone());
+                    this.send_to(&serial_owned, InputEvent::KeyClick(code));
+                    this.vol_hold = Some((serial_owned.clone(), code, Instant::now()));
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.vol_hold = None;
+                }),
+            )
+            .child(
+                svg()
+                    .data(icon)
+                    .size(px(17.))
+                    .text_color(theme::text_secondary()),
+            )
+    }
+
+    fn empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let missing_adb = self.error.contains("adb");
+        let missing_hdc = self.error.contains("hdc");
+        let has_devices = !self.devices.is_empty();
+        let mut device_cards = Vec::with_capacity(self.devices.len());
+        for d in &self.devices {
+            device_cards.push(self.device_card(d, cx));
+        }
+
+        div()
+            .flex_1()
+            .size_full()
+            .px(px(24.))
+            .py(px(28.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(theme::bg_canvas())
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(320.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .w(px(52.))
+                            .h(px(52.))
+                            .rounded(px(14.))
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_default())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(theme::text_secondary())
+                            .child(
+                                svg()
+                                    .data(icons::SMARTPHONE)
+                                    .size(px(24.))
+                                    .text_color(theme::text_secondary()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .child(if has_devices {
+                                        "选择要投屏的设备"
+                                    } else {
+                                        "等待连接 Android、iPhone 或 HarmonyOS"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_secondary())
+                                    .text_center()
+                                    .child(if has_devices {
+                                        "点击下方 USB 设备开始投屏"
+                                    } else {
+                                        "Android 请开启 USB 调试；iPhone 请信任电脑并打开开发者模式；HarmonyOS 请开启 USB 调试并信任电脑"
+                                    }),
+                            ),
+                    )
+                    .when(!self.error.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .px(px(12.))
+                                .py(px(10.))
+                                .rounded(px(9.))
+                                .bg(theme::danger_soft())
+                                .border_1()
+                                .border_color(theme::danger_border())
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(theme::danger())
+                                        .child(self.error.clone()),
+                                )
+                                .when(missing_adb, |el| {
+                                    el.child(
+                                        div()
+                                            .id("pick-adb-btn")
+                                            .self_start()
+                                            .px(px(10.))
+                                            .py(px(5.))
+                                            .rounded(px(6.))
+                                            .bg(theme::bg_elevated())
+                                            .border_1()
+                                            .border_color(theme::border_strong())
+                                            .hover(|s| s.bg(theme::bg_hover()))
+                                            .text_size(px(11.5))
+                                            .text_color(theme::text_primary())
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|_this, _, window, cx| {
+                                                Self::schedule_pick_adb(window, cx);
+                                            }))
+                                            .child("选择 adb 路径…"),
+                                    )
+                                })
+                                .when(missing_hdc, |el| {
+                                    el.child(
+                                        div()
+                                            .id("pick-hdc-btn")
+                                            .self_start()
+                                            .px(px(10.))
+                                            .py(px(5.))
+                                            .rounded(px(6.))
+                                            .bg(theme::bg_elevated())
+                                            .border_1()
+                                            .border_color(theme::border_strong())
+                                            .hover(|s| s.bg(theme::bg_hover()))
+                                            .text_size(px(11.5))
+                                            .text_color(theme::text_primary())
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|_this, _, window, cx| {
+                                                Self::schedule_pick_hdc(window, cx);
+                                            }))
+                                            .child("选择 hdc 路径…"),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(has_devices, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .children(device_cards),
+                        )
+                    }),
+            )
+    }
+
+    fn device_card(&self, d: &MirrorDevice, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let serial = d.serial.clone();
+        let can = d.can_mirror();
+        let badge_text = d.badge();
+        let (badge_bg, badge_fg) = if !d.usb {
+            (theme::bg_elevated(), theme::text_muted())
+        } else {
+            match d.state {
+                DeviceState::Ready => (theme::success_soft(), theme::success()),
+                DeviceState::Unauthorized => (theme::warning_soft(), theme::warning()),
+                DeviceState::Offline | DeviceState::Unsupported | DeviceState::Other(_) => {
+                    (theme::bg_elevated(), theme::text_muted())
+                }
+            }
+        };
+
+        div()
+            .id(SharedString::from(format!("dev-{}", serial)))
+            .w_full()
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(10.))
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_default())
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .when(can, |el| {
+                el.cursor_pointer()
+                    .hover(|s| {
+                        s.bg(theme::bg_elevated())
+                            .border_color(theme::border_strong())
+                    })
+                    .active(|s| s.bg(theme::bg_active()))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.start_device(serial.clone());
+                    }))
+            })
+            .when(!can, |el| el.opacity(0.65))
+            .child(
+                div()
+                    .w(px(32.))
+                    .h(px(32.))
+                    .flex_shrink_0()
+                    .rounded(px(8.))
+                    .bg(theme::bg_elevated())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(theme::text_secondary())
+                    .child(
+                        svg()
+                            .data(icons::SMARTPHONE)
+                            .size(px(16.))
+                            .text_color(theme::text_secondary()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_primary())
+                            .child(format!("{} · {}", d.platform.label(), d.name)),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(theme::text_muted())
+                            .child(if can {
+                                d.detail.clone()
+                            } else {
+                                d.reason.clone()
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(px(99.))
+                    .bg(badge_bg)
+                    .text_size(px(10.5))
+                    .text_color(badge_fg)
+                    .child(badge_text),
+            )
+            .when(can, |el| {
+                el.child(
+                    svg()
+                        .data(icons::CHEVRON_RIGHT)
+                        .size(px(14.))
+                        .flex_shrink_0()
+                        .text_color(theme::text_muted()),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn footer(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+        let left_info = if let Some(toast) = &self.toast {
+            div()
+                .overflow_hidden()
+                .truncate()
+                .text_color(if toast.is_error {
+                    theme::danger()
+                } else {
+                    theme::text_secondary()
+                })
+                .child(toast.text.clone())
+                .into_any_element()
+        } else {
+            div()
+                .overflow_hidden()
+                .truncate()
+                .child(self.status.clone())
+                .into_any_element()
+        };
+
+        div()
+            .h(px(FOOTER_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(10.))
+            .bg(theme::bg_chrome())
+            .border_t_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .items_center()
+            .text_size(px(11.))
+            .text_color(theme::text_muted())
+            .child(left_info)
+    }
+
+    fn pane_footer(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let pane = self.panes.get(serial);
+        let focused_serial = self
+            .focused_serial
+            .clone()
+            .or_else(|| self.visible_serials.first().cloned());
+        let show_toast = focused_serial.as_deref() == Some(serial);
+
+        let left_info = if show_toast {
+            if let Some(toast) = &self.toast {
+                div()
+                    .overflow_hidden()
+                    .truncate()
+                    .text_color(if toast.is_error {
+                        theme::danger()
+                    } else {
+                        theme::text_secondary()
+                    })
+                    .child(toast.text.clone())
+                    .into_any_element()
+            } else {
+                self.pane_footer_stats(pane)
+            }
+        } else {
+            self.pane_footer_stats(pane)
+        };
+
+        let recording = pane.map(|p| p.recording).unwrap_or(false);
+        let record_elapsed = pane.map(|p| p.record_elapsed).unwrap_or_default();
+        let last_record = pane.and_then(|p| p.last_record.clone());
+        let serial_dismiss = serial.to_string();
+
+        let right_info = if recording {
+            let secs = record_elapsed.as_secs();
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_color(theme::danger())
+                .font_weight(FontWeight::MEDIUM)
+                .child(
+                    div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(theme::danger_solid()),
+                )
+                .child(format!("录制 {:02}:{:02}", secs / 60, secs % 60))
+                .into_any_element()
+        } else if let Some(path) = last_record {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("reveal-{serial}")))
+                        .px(px(6.))
+                        .h(px(18.))
+                        .rounded(px(4.))
+                        .bg(theme::bg_elevated())
+                        .border_1()
+                        .border_color(theme::border_default())
+                        .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(px(10.5))
+                        .text_color(theme::text_secondary())
+                        .cursor_pointer()
+                        .tooltip(Tooltip::build(
+                            format!(
+                                "在 Finder 中显示 {}",
+                                path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                            ),
+                            None,
+                        ))
+                        .on_click(move |_, _, _| {
+                            let _ = std::process::Command::new("open")
+                                .arg("-R")
+                                .arg(&path)
+                                .status();
+                        })
+                        .child(
+                            svg()
+                                .data(icons::FOLDER)
+                                .size(px(11.))
+                                .text_color(theme::text_secondary()),
+                        )
+                        .child("在 Finder 中显示"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("dismiss-rec-{serial}")))
+                        .w(px(18.))
+                        .h(px(18.))
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(theme::text_muted())
+                        .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(pane) = this.panes.get_mut(&serial_dismiss) {
+                                pane.last_record = None;
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            svg()
+                                .data(icons::CLOSE)
+                                .size(px(10.))
+                                .text_color(theme::text_muted()),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        let platform = pane.map(|p| p.platform).unwrap_or(Platform::Android);
+
+        div()
+            .h(px(FOOTER_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(10.))
+            .bg(theme::bg_chrome())
+            .border_t_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .text_size(px(11.))
+            .text_color(theme::text_muted())
+            .child(div().flex_1().min_w_0().overflow_hidden().child(left_info))
+            .when(matches!(platform, Platform::Android | Platform::Harmony), |el| {
+                el.child(self.quality_segmented(serial, cx))
+            })
+            .child(right_info)
+    }
+
+    fn pane_footer_stats(&self, pane: Option<&DevicePane>) -> gpui::AnyElement {
+        let Some(pane) = pane else {
+            return div().into_any_element();
+        };
+        let stats = if pane.frame_w > 0 && pane.frame_h > 0 {
+            format!("{}×{} · {:.0} fps", pane.frame_w, pane.frame_h, pane.fps)
+        } else {
+            pane.status.clone()
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .overflow_hidden()
+            .child(div().truncate().child(stats))
+            .when(pane.quality_actual != pane.quality_selected, |el| {
+                el.child(
+                    div()
+                        .px(px(5.))
+                        .py(px(0.5))
+                        .rounded(px(4.))
+                        .bg(theme::warning_soft())
+                        .text_color(theme::warning())
+                        .text_size(px(10.))
+                        .child(format!("实际 {}", pane.quality_actual.label())),
+                )
+            })
+            .when(
+                matches!(pane.platform, Platform::Android) && !pane.display_on,
+                |el| {
+                    el.child(
+                        div()
+                            .px(px(5.))
+                            .py(px(0.5))
+                            .rounded(px(4.))
+                            .bg(theme::accent_soft())
+                            .text_color(theme::accent())
+                            .text_size(px(10.))
+                            .child("物理屏已关"),
+                    )
+                },
+            )
+            .into_any_element()
+    }
+}
+
+fn frame_missing(app: &DevicitApp, serial: &str) -> bool {
+    app.panes
+        .get(serial)
+        .map(|p| p.frame.is_none())
+        .unwrap_or(true)
+}
+
+fn paint_crosshair(window: &mut Window, bounds: Bounds<Pixels>, snapshot: CrosshairSnapshot) {
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    if width <= 1.0 || height <= 1.0 {
+        return;
+    }
+    let geom = geom_for_short_side(width.min(height));
+    let cx = f32::from(bounds.origin.x) + snapshot.norm_x * width;
+    let cy = f32::from(bounds.origin.y) + snapshot.norm_y * height;
+    let stroke = if snapshot.highlighted {
+        geom.stroke * 1.28
+    } else {
+        geom.stroke
+    };
+    let color = if snapshot.highlighted {
+        rgb(0xff5a47)
+    } else {
+        rgb(0xf4f5f7)
+    };
+    let outline = rgb(0x101114);
+
+    paint_crosshair_shape(window, cx, cy, geom, stroke + geom.outline, outline, 0.92);
+    paint_crosshair_shape(window, cx, cy, geom, stroke, color, 1.0);
+
+    if let Some(pulse) = snapshot.pulse {
+        let radius = geom.pulse_radius(pulse);
+        let fade = (1.0 - pulse.clamp(0.0, 1.0)).powf(1.15);
+        paint_ring(
+            window,
+            cx,
+            cy,
+            radius,
+            stroke + geom.outline,
+            outline,
+            fade * 0.9,
+        );
+        paint_ring(window, cx, cy, radius, stroke, color, fade);
+    }
+}
+
+fn paint_crosshair_shape(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    geom: crate::overlay::CrosshairGeom,
+    stroke: f32,
+    color: gpui::Rgba,
+    alpha: f32,
+) {
+    let mut color = color;
+    color.a = alpha;
+    paint_ring(window, cx, cy, geom.ring_r, stroke, color, alpha);
+    paint_disk(window, cx, cy, geom.center_r, color, alpha);
+    paint_line(
+        window,
+        cx - geom.arm_len,
+        cy,
+        cx - geom.gap,
+        cy,
+        stroke,
+        color,
+    );
+    paint_line(
+        window,
+        cx + geom.gap,
+        cy,
+        cx + geom.arm_len,
+        cy,
+        stroke,
+        color,
+    );
+    paint_line(
+        window,
+        cx,
+        cy - geom.arm_len,
+        cx,
+        cy - geom.gap,
+        stroke,
+        color,
+    );
+    paint_line(
+        window,
+        cx,
+        cy + geom.gap,
+        cx,
+        cy + geom.arm_len,
+        stroke,
+        color,
+    );
+}
+
+fn paint_line(
+    window: &mut Window,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    stroke: f32,
+    color: gpui::Rgba,
+) {
+    let mut builder = PathBuilder::stroke(px(stroke.max(1.0)));
+    builder.move_to(point(px(x0), px(y0)));
+    builder.line_to(point(px(x1), px(y1)));
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_ring(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    stroke: f32,
+    mut color: gpui::Rgba,
+    alpha: f32,
+) {
+    color.a = alpha;
+    let mut builder = PathBuilder::stroke(px(stroke.max(1.0)));
+    builder.move_to(point(px(cx + radius), px(cy)));
+    builder.arc_to(
+        point(px(radius), px(radius)),
+        px(0.),
+        true,
+        true,
+        point(px(cx - radius), px(cy)),
+    );
+    builder.arc_to(
+        point(px(radius), px(radius)),
+        px(0.),
+        true,
+        true,
+        point(px(cx + radius), px(cy)),
+    );
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_disk(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    mut color: gpui::Rgba,
+    alpha: f32,
+) {
+    color.a = alpha;
+    let mut builder = PathBuilder::fill();
+    builder.move_to(point(px(cx + radius), px(cy)));
+    builder.arc_to(
+        point(px(radius), px(radius)),
+        px(0.),
+        true,
+        true,
+        point(px(cx - radius), px(cy)),
+    );
+    builder.arc_to(
+        point(px(radius), px(radius)),
+        px(0.),
+        true,
+        true,
+        point(px(cx + radius), px(cy)),
+    );
+    builder.close();
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}

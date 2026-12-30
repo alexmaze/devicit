@@ -1,0 +1,48 @@
+[package]
+name = "devicit"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "macOS Android, iOS and HarmonyOS USB screen mirroring tool"
+
+[dependencies]
+anyhow = "1"
+block2 = "0.6"
+byteorder = "1"
+bytes = "1"
+h2 = "0.4"
+http = "1"
+chrono = "0.4"
+directories = "6"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+idevice = { version = "=0.1.68", features = [
+    "amfi",
+    "core_device",
+    "core_device_proxy",
+    "cryptexd",
+    "display_stream",
+    "mobile_image_mounter",
+    "rsd",
+    "tss",
+    "tunnel_tcp_stack",
+    "usbmuxd",
+    "xpc",
+] }
+libc = "0.2"
+log = "0.4"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", features = ["NSCursor"] }
+objc2-core-foundation = { version = "0.3.2", features = ["CFArray", "CFDictionary", "CFString", "CFNumber"] }
+objc2-core-media = { version = "0.3.2", features = ["CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime"] }
+objc2-core-video = { version = "0.3.2", features = ["CVPixelBuffer", "CVPixelBufferPool"] }
+objc2-foundation = "0.3.2"
+objc2-video-toolbox = { version = "0.3.2", features = ["VTCompressionProperties", "VTCompressionSession", "VTDecompressionSession", "VTErrors", "VTPixelTransferSession", "VTSession", "block2", "objc2-core-media", "objc2-core-video"] }
+parking_lot = "0.13"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
+unicode-segmentation = "1"
+uuid = { version = "1", features = ["v4"] }
