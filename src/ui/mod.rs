@@ -14,7 +14,8 @@ use gpui::{
     InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render,
     ScrollEvent, SharedString, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowControlArea, WindowOptions, actions, div, point, prelude::*, px, rgba, size, svg,
+    WindowControlArea, WindowOptions, actions, div, point, prelude::*, px, relative, rgba, size,
+    svg,
 };
 use objc2_app_kit::NSCursor;
 
@@ -31,6 +32,8 @@ use crate::theme::{
     self, FOOTER_HEIGHT, IME_DRAWER_HEIGHT, QUALITY_BAR_HEIGHT, RAIL_WIDTH, TITLEBAR_HEIGHT,
     TRAFFIC_LIGHTS_WIDTH, Tooltip,
 };
+use crate::updater::version::current_version_string;
+use crate::updater::{ReleaseInfo, UpdateHandle, UpdateNotice, UpdatePhase, format_bytes};
 
 use self::surface::VideoSurfaceView;
 
@@ -39,6 +42,8 @@ actions!(
     [
         Quit,
         About,
+        CheckForUpdates,
+        ToggleAutoUpdateCheck,
         PickAdb,
         PickHdc,
         ToggleIme,
@@ -56,6 +61,25 @@ actions!(
     ]
 );
 
+fn build_menus(auto_check: bool) -> [Menu; 1] {
+    [Menu::new("devicit").items([
+        MenuItem::action("关于 devicit", About),
+        MenuItem::action("检查更新…", CheckForUpdates),
+        MenuItem::action("自动检查更新", ToggleAutoUpdateCheck).checked(auto_check),
+        MenuItem::separator(),
+        MenuItem::action("选择 adb…", PickAdb),
+        MenuItem::action("选择 hdc…", PickHdc),
+        MenuItem::separator(),
+        MenuItem::action("贴合画面比例", FitAspect),
+        MenuItem::action("中文输入栏", ToggleIme),
+        MenuItem::action("显示点击标识", ToggleCrosshair),
+        MenuItem::action("永不熄屏", ToggleStayAwake),
+        MenuItem::action("开关物理屏幕", ToggleDisplayPower),
+        MenuItem::separator(),
+        MenuItem::action("退出", Quit),
+    ])]
+}
+
 pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
@@ -71,21 +95,10 @@ pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
         KeyBinding::new("cmd-shift-down", VolDown, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.set_menus([Menu::new("devicit").items([
-        MenuItem::action("关于 devicit", About),
-        MenuItem::action("选择 adb…", PickAdb),
-        MenuItem::action("选择 hdc…", PickHdc),
-        MenuItem::separator(),
-        MenuItem::action("贴合画面比例", FitAspect),
-        MenuItem::action("中文输入栏", ToggleIme),
-        MenuItem::action("显示点击标识", ToggleCrosshair),
-        MenuItem::action("永不熄屏", ToggleStayAwake),
-        MenuItem::action("开关物理屏幕", ToggleDisplayPower),
-        MenuItem::separator(),
-        MenuItem::action("退出", Quit),
-    ])]);
+    cx.set_menus(build_menus(prefs.update.auto_check));
 
     let handle = session::spawn(prefs.clone());
+    let updater = UpdateHandle::spawn(prefs.clone(), handle.wake_sender());
     let bounds = initial_bounds(cx, &prefs);
     let activate_flag = Arc::new(AtomicBool::new(false));
     {
@@ -115,7 +128,9 @@ pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
         move |window, cx| {
             window.set_window_title("Devicit");
             let fast_tick = Arc::new(AtomicBool::new(false));
-            let view = cx.new(|cx| DevicitApp::new(handle, prefs, fast_tick.clone(), window, cx));
+            let view = cx.new(|cx| {
+                DevicitApp::new(handle, updater, prefs, fast_tick.clone(), window, cx)
+            });
             window.focus(&view.read(cx).focus_handle.clone(), cx);
             let view_clone = view.clone();
             let activate_flag = activate_flag.clone();
@@ -323,6 +338,9 @@ struct PendingLayout {
 
 struct DevicitApp {
     session: SessionHandle,
+    updater: UpdateHandle,
+    update_phase: UpdatePhase,
+    update_panel_open: bool,
     focus_handle: FocusHandle,
     prefs: Prefs,
     fast_tick: Arc<AtomicBool>,
@@ -356,6 +374,7 @@ struct DevicitApp {
 impl DevicitApp {
     fn new(
         session: SessionHandle,
+        updater: UpdateHandle,
         prefs: Prefs,
         fast_tick: Arc<AtomicBool>,
         window: &mut Window,
@@ -402,8 +421,12 @@ impl DevicitApp {
                 this.set_system_cursor_hidden(false);
             }
         });
+        let update_phase = updater.phase();
         Self {
             session,
+            updater,
+            update_phase,
+            update_panel_open: false,
             focus_handle: cx.focus_handle(),
             prefs,
             fast_tick,
@@ -646,6 +669,47 @@ impl DevicitApp {
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let events: Vec<UiEvent> = self.session.events.lock().drain(..).collect();
         let mut dirty = !events.is_empty();
+
+        let next_phase = self.updater.phase();
+        if next_phase != self.update_phase {
+            if matches!(next_phase, UpdatePhase::Idle) {
+                self.update_panel_open = false;
+            }
+            self.update_phase = next_phase;
+            dirty = true;
+        }
+        for notice in self.updater.drain_notices() {
+            match notice {
+                UpdateNotice::UpToDate { version } => {
+                    self.show_toast(format!("当前已是最新版本 (v{version})"), false);
+                    dirty = true;
+                }
+                UpdateNotice::FoundUpdate { manual } => {
+                    if manual {
+                        self.update_panel_open = true;
+                        self.add_picker_open = false;
+                    }
+                    dirty = true;
+                }
+                UpdateNotice::CheckFailed { message } => {
+                    self.show_toast(format!("检查更新失败: {message}"), true);
+                    dirty = true;
+                }
+                UpdateNotice::LastCheckRecorded(ts) => {
+                    self.prefs.update.last_check_ts = Some(ts);
+                    let prefs_snapshot = self.prefs.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = prefs_snapshot.save_update_prefs();
+                        })
+                        .detach();
+                }
+                UpdateNotice::ReadyToQuit => {
+                    cx.quit();
+                    return;
+                }
+            }
+        }
         for event in events {
             match event {
                 UiEvent::Devices(devices) => {
@@ -1475,7 +1539,35 @@ impl Render for DevicitApp {
             )
             .on_action(cx.listener(|this, _: &About, _, cx| {
                 this.show_toast(
-                    "devicit · scrcpy-server v5.2 (Apache-2.0) · idevice (MIT) · HOScrcpy",
+                    format!(
+                        "devicit v{} · scrcpy-server v5.2 (Apache-2.0) · idevice (MIT) · HOScrcpy",
+                        current_version_string()
+                    ),
+                    false,
+                );
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| {
+                this.updater.check_manual();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAutoUpdateCheck, _, cx| {
+                let next = !this.prefs.update.auto_check;
+                this.prefs.update.auto_check = next;
+                this.updater.set_auto_check(next);
+                cx.set_menus(build_menus(next));
+                let prefs_snapshot = this.prefs.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = prefs_snapshot.save_update_prefs();
+                    })
+                    .detach();
+                this.show_toast(
+                    if next {
+                        "已开启自动检查更新"
+                    } else {
+                        "已关闭自动检查更新"
+                    },
                     false,
                 );
                 cx.notify();
@@ -1555,6 +1647,7 @@ impl Render for DevicitApp {
             .child(self.workspace(window, cx))
             .when(self.layout_serials.is_empty(), |el| el.child(self.footer(cx)))
             .when(self.add_picker_open, |el| el.child(self.add_picker(cx)))
+            .when(self.update_panel_open, |el| el.child(self.update_panel(cx)))
     }
 }
 
@@ -1573,12 +1666,15 @@ impl DevicitApp {
             theme::text_muted()
         };
 
+        let update_pill = self.titlebar_update_pill(cx);
+
         div()
             .h(px(TITLEBAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
             .flex()
             .items_center()
+            .gap(px(6.))
             .pr(px(10.))
             .bg(theme::bg_chrome())
             .border_b_1()
@@ -1613,6 +1709,7 @@ impl DevicitApp {
                             .child("Devicit"),
                     ),
             )
+            .when_some(update_pill, |el, pill| el.child(pill))
             .when(show_plus, |el| {
                 el.child(
                     div()
@@ -1629,6 +1726,9 @@ impl DevicitApp {
                         .tooltip(Tooltip::build("添加设备", None))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.add_picker_open = !this.add_picker_open;
+                            if this.add_picker_open {
+                                this.update_panel_open = false;
+                            }
                             cx.notify();
                         }))
                         .child(
@@ -1639,6 +1739,625 @@ impl DevicitApp {
                         ),
                 )
             })
+    }
+
+    fn titlebar_update_pill(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (label, tip, is_error, interactive) = match &self.update_phase {
+            UpdatePhase::Idle => return None,
+            UpdatePhase::Checking { manual: false } => return None,
+            UpdatePhase::Checking { manual: true } => (
+                "检查中…".to_string(),
+                "正在检查更新".to_string(),
+                false,
+                false,
+            ),
+            UpdatePhase::Available(info) => (
+                format!("v{}", info.version),
+                format!("发现新版本 v{}，点击查看更新", info.version),
+                false,
+                true,
+            ),
+            UpdatePhase::Downloading {
+                received, total, ..
+            } => {
+                let text = match total {
+                    Some(total) if *total > 0 => {
+                        let pct = ((*received as f64 / *total as f64) * 100.0).clamp(0.0, 100.0);
+                        format!("更新 {:.0}%", pct)
+                    }
+                    _ => format!("更新 {}", format_bytes(*received)),
+                };
+                (text, "正在下载更新，点击查看进度".to_string(), false, true)
+            }
+            UpdatePhase::Verifying { .. } => (
+                "校验中…".to_string(),
+                "正在校验更新包完整性".to_string(),
+                false,
+                true,
+            ),
+            UpdatePhase::Installing { .. } => (
+                "重启中…".to_string(),
+                "正在应用更新并重启".to_string(),
+                false,
+                true,
+            ),
+            UpdatePhase::Failed { .. } => (
+                "更新失败".to_string(),
+                "点击查看错误详情或重试".to_string(),
+                true,
+                true,
+            ),
+        };
+
+        let (bg, border, fg) = if is_error {
+            (theme::danger_soft(), theme::danger_border(), theme::danger())
+        } else {
+            (theme::accent_soft(), theme::accent_border(), theme::accent())
+        };
+
+        let pill = div()
+            .id("titlebar-update-pill")
+            .h(px(22.))
+            .px(px(8.))
+            .flex_shrink_0()
+            .rounded(px(99.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg)
+            .tooltip(Tooltip::build(tip, None))
+            .when(interactive, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.update_panel_open = !this.update_panel_open;
+                        if this.update_panel_open {
+                            this.add_picker_open = false;
+                        }
+                        cx.notify();
+                    }))
+            })
+            .child(svg().data(icons::UPDATE_ARROW).size(px(12.)).text_color(fg))
+            .child(label);
+
+        Some(pill.into_any_element())
+    }
+
+    fn update_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let any_recording = self.panes.values().any(|p| p.recording);
+        let cur_ver = current_version_string();
+
+        let (title, body_el): (&'static str, gpui::AnyElement) = match &self.update_phase {
+            UpdatePhase::Available(info) => {
+                ("发现新版本", self.update_panel_available(info, &cur_ver, any_recording, cx))
+            }
+            UpdatePhase::Downloading {
+                info,
+                received,
+                total,
+            } => (
+                "正在下载更新",
+                self.update_panel_downloading(info, *received, *total, cx),
+            ),
+            UpdatePhase::Verifying { info } => (
+                "正在校验更新",
+                self.update_panel_busy(
+                    &cur_ver,
+                    &info.version,
+                    "正在校验 SHA-256 摘要、Info.plist 与代码签名…",
+                ),
+            ),
+            UpdatePhase::Installing { info } => (
+                "正在安装更新",
+                self.update_panel_busy(&cur_ver, &info.version, "正在替换应用并准备自动重启…"),
+            ),
+            UpdatePhase::Failed { message, info, .. } => (
+                "更新失败",
+                self.update_panel_failed(message, info.as_ref(), cx),
+            ),
+            UpdatePhase::Checking { .. } => (
+                "检查更新",
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::text_secondary())
+                    .child("正在检查最新版本…")
+                    .into_any_element(),
+            ),
+            UpdatePhase::Idle => (
+                "已是最新版本",
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::text_secondary())
+                    .child(format!("当前版本 v{cur_ver} 已是最新"))
+                    .into_any_element(),
+            ),
+        };
+
+        div()
+            .id("update-panel")
+            .absolute()
+            .top(px(TITLEBAR_HEIGHT + 6.))
+            .right(px(10.))
+            .w(px(288.))
+            .p(px(12.))
+            .rounded(px(10.))
+            .bg(theme::bg_elevated())
+            .border_1()
+            .border_color(theme::border_strong())
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .id("update-panel-close")
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.update_panel_open = false;
+                                cx.notify();
+                            }))
+                            .child(
+                                svg()
+                                    .data(icons::CLOSE)
+                                    .size(px(11.))
+                                    .text_color(theme::text_muted()),
+                            ),
+                    ),
+            )
+            .child(body_el)
+    }
+
+    fn update_panel_available(
+        &self,
+        info: &ReleaseInfo,
+        cur_ver: &str,
+        any_recording: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let can_self_update = info.installability.can_self_update();
+        let unavailable_reason = info.installability.unavailable_reason().map(str::to_string);
+        let html_url = info.html_url.clone();
+        let html_url_dl = info.html_url.clone();
+        let skip_ver = info.version.clone();
+        let size_label = info.asset_size.map(format_bytes);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_primary())
+                            .child(format!("v{cur_ver} → v{}", info.version)),
+                    )
+                    .when_some(size_label, |el, size_text| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::text_muted())
+                                .child(size_text),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .p(px(8.))
+                    .rounded(px(7.))
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme::text_secondary())
+                            .child(info.notes.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("update-open-notes")
+                            .self_start()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_size(px(11.))
+                            .text_color(theme::accent())
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.85))
+                            .on_click(move |_, _, _| {
+                                let _ = std::process::Command::new("open").arg(&html_url).spawn();
+                            })
+                            .child("查看完整更新日志")
+                            .child(
+                                svg()
+                                    .data(icons::EXTERNAL_LINK)
+                                    .size(px(11.))
+                                    .text_color(theme::accent()),
+                            ),
+                    ),
+            )
+            .when(any_recording && can_self_update, |el| {
+                el.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .bg(theme::warning_soft())
+                        .text_size(px(11.))
+                        .text_color(theme::warning())
+                        .child("正在录屏中，请先停止录屏后再执行一键更新"),
+                )
+            })
+            .when_some(unavailable_reason, |el, reason| {
+                el.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .bg(theme::bg_surface())
+                        .text_size(px(11.))
+                        .text_color(theme::text_secondary())
+                        .child(reason),
+                )
+            })
+            .child(if can_self_update {
+                let disabled = any_recording;
+                div()
+                    .id("update-install-now")
+                    .w_full()
+                    .h(px(30.))
+                    .rounded(px(7.))
+                    .bg(theme::accent())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_primary())
+                    .when(disabled, |el| el.opacity(0.45))
+                    .when(!disabled, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(theme::accent_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.panes.values().any(|p| p.recording) {
+                                    this.show_toast("请先停止录屏后再更新", true);
+                                    cx.notify();
+                                    return;
+                                }
+                                this.updater.start_install();
+                                cx.notify();
+                            }))
+                    })
+                    .child("一键更新并重启")
+                    .into_any_element()
+            } else {
+                div()
+                    .id("update-open-release")
+                    .w_full()
+                    .h(px(30.))
+                    .rounded(px(7.))
+                    .bg(theme::accent())
+                    .hover(|s| s.bg(theme::accent_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_primary())
+                    .on_click(move |_, _, _| {
+                        let _ = std::process::Command::new("open").arg(&html_url_dl).spawn();
+                    })
+                    .child("打开发布页下载")
+                    .child(
+                        svg()
+                            .data(icons::EXTERNAL_LINK)
+                            .size(px(12.))
+                            .text_color(theme::text_primary()),
+                    )
+                    .into_any_element()
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("update-later")
+                            .flex_1()
+                            .h(px(26.))
+                            .rounded(px(6.))
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_default())
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .text_color(theme::text_secondary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.update_panel_open = false;
+                                cx.notify();
+                            }))
+                            .child("稍后提醒"),
+                    )
+                    .child(
+                        div()
+                            .id("update-skip")
+                            .flex_1()
+                            .h(px(26.))
+                            .rounded(px(6.))
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_default())
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .text_color(theme::text_secondary())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.prefs.update.skipped_version = Some(skip_ver.clone());
+                                let prefs_snapshot = this.prefs.clone();
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let _ = prefs_snapshot.save_update_prefs();
+                                    })
+                                    .detach();
+                                this.updater.skip_version(skip_ver.clone());
+                                this.update_panel_open = false;
+                                this.show_toast(format!("已跳过 v{skip_ver}"), false);
+                                cx.notify();
+                            }))
+                            .child("跳过此版本"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn update_panel_downloading(
+        &self,
+        info: &ReleaseInfo,
+        received: u64,
+        total: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let ratio = match total {
+            Some(total) if total > 0 => (received as f32 / total as f32).clamp(0.0, 1.0),
+            _ => 0.0,
+        };
+        let progress_text = match total {
+            Some(total) if total > 0 => format!(
+                "{} / {} · {:.0}%",
+                format_bytes(received),
+                format_bytes(total),
+                ratio * 100.0
+            ),
+            _ => format!("已下载 {}", format_bytes(received)),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::text_secondary())
+                    .child(format!("正在下载 Devicit v{}", info.version)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(6.))
+                    .rounded(px(99.))
+                    .bg(theme::bg_track())
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(ratio))
+                            .rounded(px(99.))
+                            .bg(theme::accent()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme::text_muted())
+                    .child(progress_text),
+            )
+            .child(
+                div()
+                    .id("update-cancel")
+                    .w_full()
+                    .h(px(28.))
+                    .rounded(px(6.))
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_default())
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.5))
+                    .text_color(theme::text_primary())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.updater.cancel_download();
+                        cx.notify();
+                    }))
+                    .child("取消下载"),
+            )
+            .into_any_element()
+    }
+
+    fn update_panel_busy(
+        &self,
+        cur_ver: &str,
+        target_ver: &str,
+        status: &str,
+    ) -> gpui::AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_primary())
+                    .child(format!("v{cur_ver} → v{target_ver}")),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme::text_secondary())
+                    .child(status.to_string()),
+            )
+            .into_any_element()
+    }
+
+    fn update_panel_failed(
+        &self,
+        message: &str,
+        info: Option<&ReleaseInfo>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let has_info = info.is_some();
+        let html_url = info.map(|i| i.html_url.clone());
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .p(px(8.))
+                    .rounded(px(7.))
+                    .bg(theme::danger_soft())
+                    .border_1()
+                    .border_color(theme::danger_border())
+                    .text_size(px(11.5))
+                    .text_color(theme::danger())
+                    .child(message.to_string()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("update-retry")
+                            .flex_1()
+                            .h(px(28.))
+                            .rounded(px(6.))
+                            .bg(theme::accent())
+                            .hover(|s| s.bg(theme::accent_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_primary())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if has_info {
+                                    this.updater.start_install();
+                                } else {
+                                    this.updater.check_manual();
+                                }
+                                cx.notify();
+                            }))
+                            .child("重试"),
+                    )
+                    .when_some(html_url, |el, url| {
+                        el.child(
+                            div()
+                                .id("update-failed-open")
+                                .flex_1()
+                                .h(px(28.))
+                                .rounded(px(6.))
+                                .bg(theme::bg_surface())
+                                .border_1()
+                                .border_color(theme::border_default())
+                                .hover(|s| s.bg(theme::bg_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.5))
+                                .text_color(theme::text_primary())
+                                .on_click(move |_, _, _| {
+                                    let _ = std::process::Command::new("open").arg(&url).spawn();
+                                })
+                                .child("手动下载"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("update-failed-dismiss")
+                            .px(px(10.))
+                            .h(px(28.))
+                            .rounded(px(6.))
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_default())
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .text_color(theme::text_secondary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.updater.dismiss_failure();
+                                this.update_panel_open = false;
+                                cx.notify();
+                            }))
+                            .child("关闭"),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn device_identity(&self, serial: &str) -> impl IntoElement {

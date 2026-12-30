@@ -49,3 +49,11 @@ pub fn server_cache_path() -> PathBuf {
 pub fn harmony_asset_dir() -> PathBuf {
     support_dir().join("hosscrcpy")
 }
+
+pub fn updates_dir() -> PathBuf {
+    support_dir().join("updates")
+}
+
+pub fn updater_log_path() -> PathBuf {
+    logs_dir().join("updater.log")
+}

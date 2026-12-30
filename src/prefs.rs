@@ -91,6 +91,30 @@ fn default_display_on() -> bool {
     true
 }
 
+fn default_auto_check() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatePrefs {
+    #[serde(default = "default_auto_check")]
+    pub auto_check: bool,
+    #[serde(default)]
+    pub skipped_version: Option<String>,
+    #[serde(default)]
+    pub last_check_ts: Option<i64>,
+}
+
+impl Default for UpdatePrefs {
+    fn default() -> Self {
+        Self {
+            auto_check: default_auto_check(),
+            skipped_version: None,
+            last_check_ts: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DevicePrefs {
     #[serde(default = "default_crosshair")]
@@ -132,6 +156,8 @@ pub struct Prefs {
     pub stay_awake_originals: HashMap<String, String>,
     #[serde(default)]
     pub devices: HashMap<String, DevicePrefs>,
+    #[serde(default)]
+    pub update: UpdatePrefs,
 }
 
 impl Default for Prefs {
@@ -148,6 +174,7 @@ impl Default for Prefs {
             stay_awake_original: None,
             stay_awake_originals: HashMap::new(),
             devices: HashMap::new(),
+            update: UpdatePrefs::default(),
         }
     }
 }
@@ -233,6 +260,13 @@ impl Prefs {
         disk.save()
     }
 
+    pub fn save_update_prefs(&self) -> Result<()> {
+        let _guard = prefs_file_lock().lock();
+        let mut disk = Self::load();
+        disk.update = self.update.clone();
+        disk.save()
+    }
+
     pub fn save_session_state(&self) -> Result<()> {
         let _guard = prefs_file_lock().lock();
         let mut disk = Self::load();
@@ -299,6 +333,25 @@ mod tests {
         assert!(!prefs.stay_awake_for("SERIAL-B"));
         assert_eq!(prefs.quality_for("SERIAL-A"), QualityPreset::Balanced);
         assert!(prefs.display_on_for("SERIAL-A"));
+        assert!(prefs.update.auto_check);
+        assert_eq!(prefs.update.skipped_version, None);
+        assert_eq!(prefs.update.last_check_ts, None);
+    }
+
+    #[test]
+    fn update_prefs_roundtrip_preserves_other_fields() {
+        let mut disk = Prefs::default();
+        disk.set_device_crosshair("SERIAL-A", true);
+        disk.update.auto_check = false;
+        disk.update.skipped_version = Some("0.2.0".into());
+        disk.update.last_check_ts = Some(1_767_000_000);
+
+        let serialized = serde_json::to_string(&disk).unwrap();
+        let parsed: Prefs = serde_json::from_str(&serialized).unwrap();
+        assert!(parsed.crosshair_for("SERIAL-A"));
+        assert!(!parsed.update.auto_check);
+        assert_eq!(parsed.update.skipped_version.as_deref(), Some("0.2.0"));
+        assert_eq!(parsed.update.last_check_ts, Some(1_767_000_000));
     }
 
     #[test]

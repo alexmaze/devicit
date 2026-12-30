@@ -35,10 +35,10 @@ if [[ ! -f "$ROOT/assets/AppIcon.icns" ]]; then
 fi
 
 if [[ -n "$TARGET" ]]; then
-  cargo build --release --locked --target "$TARGET"
+  DEVICIT_VERSION="$VERSION" cargo build --release --locked --target "$TARGET"
   BIN="$ROOT/target/$TARGET/release/devicit"
 else
-  cargo build --release
+  DEVICIT_VERSION="$VERSION" cargo build --release
   BIN="$ROOT/target/release/devicit"
 fi
 

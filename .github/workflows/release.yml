@@ -70,7 +70,10 @@ jobs:
 
       - name: Run tests
         if: steps.version.outputs.should_release == 'true'
-        run: cargo test --locked
+        run: |
+          cargo test --locked
+          python3 scripts/next-version.py --self-test
+          python3 scripts/generate-latest-json.py --self-test
 
       - name: Build & package macOS release artifacts
         if: steps.version.outputs.should_release == 'true'
@@ -125,3 +128,34 @@ jobs:
           fi
           gh "${GH_ARGS[@]}"
           rm -f "$NOTES_FILE"
+
+      - name: Upload latest.json update manifest
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          ZIP="dist/Devicit-${TAG}-macos-arm64.zip"
+          SUMS="dist/SHA256SUMS.txt"
+          MANIFEST="dist/latest.json"
+          META_JSON="$(mktemp)"
+          NOTES_TXT="$(mktemp)"
+          gh release view "$TAG" --json body,publishedAt,url > "$META_JSON"
+          PUBLISHED_AT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("publishedAt",""))' "$META_JSON")"
+          HTML_URL="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("url",""))' "$META_JSON")"
+          python3 -c 'import json,sys; open(sys.argv[2],"w",encoding="utf-8").write(json.load(open(sys.argv[1])).get("body",""))' "$META_JSON" "$NOTES_TXT"
+          python3 scripts/generate-latest-json.py \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --repo "$REPO" \
+            --arch arm64 \
+            --zip "$ZIP" \
+            --sha256sums "$SUMS" \
+            --published-at "$PUBLISHED_AT" \
+            --html-url "$HTML_URL" \
+            --notes-file "$NOTES_TXT" \
+            --output "$MANIFEST"
+          gh release upload "$TAG" "$MANIFEST" --clobber
+          rm -f "$META_JSON" "$NOTES_TXT"

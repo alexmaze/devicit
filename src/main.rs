@@ -26,6 +26,7 @@ mod session;
 mod text_input;
 mod theme;
 mod ui;
+mod updater;
 
 use gpui::{App, QuitMode, WindowOptions};
 use gpui_platform::application;
