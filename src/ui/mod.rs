@@ -1,7 +1,7 @@
 mod surface;
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -140,11 +140,11 @@ pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
                     // File dialogs run a modal loop that still drains the main queue.
                     // `AsyncApp::update` panics if the App is already borrowed, so skip
                     // this tick and retry on the next wake instead.
-                    let _ = window_handle.update(cx, |_, _, cx| {
+                    let _ = window_handle.update(cx, |_, window, cx| {
                         if activated {
                             cx.activate(true);
                         }
-                        view_clone.update(cx, |app, cx| app.tick(cx));
+                        view_clone.update(cx, |app, cx| app.tick(window, cx));
                     });
                 }
             })
@@ -315,6 +315,9 @@ struct PendingLayout {
     serials: Vec<String>,
     target_w: f32,
     target_h: f32,
+    start_w: f32,
+    start_h: f32,
+    resized: bool,
     started: Instant,
 }
 
@@ -331,8 +334,8 @@ struct DevicitApp {
     layout_request: Option<Vec<String>>,
     pending_layout: Option<PendingLayout>,
     locked_pane_widths: HashMap<String, f32>,
-    closing_last: Option<String>,
-    last_viewport_w: f32,
+    closing_serials: HashSet<String>,
+    close_status: Option<String>,
     focused_serial: Option<String>,
     dragging_serial: Option<String>,
     status: String,
@@ -366,7 +369,7 @@ impl DevicitApp {
             this.send(CommandMsg::Shutdown);
             async {}
         });
-        let bounds = cx.observe_window_bounds(window, |this, window, _| {
+        let bounds = cx.observe_window_bounds(window, |this, window, cx| {
             let b = window.bounds();
             this.prefs.layout_version = CURRENT_LAYOUT_VERSION;
             this.prefs.window = Some(crate::prefs::WindowGeom {
@@ -375,6 +378,19 @@ impl DevicitApp {
                 width: f32::from(b.size.width),
                 height: f32::from(b.size.height),
             });
+            if let Some(pending) = &mut this.pending_layout {
+                let cur = window.viewport_size();
+                let cur_w = f32::from(cur.width);
+                let cur_h = f32::from(cur.height);
+                let size_changed = (cur_w - pending.start_w).abs() > 0.5
+                    || (cur_h - pending.start_h).abs() > 0.5;
+                let matches_target = (cur_w - pending.target_w).abs() <= 2.0
+                    && (cur_h - pending.target_h).abs() <= 2.0;
+                if size_changed || matches_target {
+                    pending.resized = true;
+                    cx.notify();
+                }
+            }
             // Debounce disk writes instead of blocking UI main thread on every drag/resize pixel.
             this.pending_geom_save = Some(Instant::now());
             this.fast_tick.store(true, Ordering::Relaxed);
@@ -399,8 +415,8 @@ impl DevicitApp {
             layout_request: None,
             pending_layout: None,
             locked_pane_widths: HashMap::new(),
-            closing_last: None,
-            last_viewport_w: 0.0,
+            closing_serials: HashSet::new(),
+            close_status: None,
             focused_serial: None,
             dragging_serial: None,
             status: "正在查找设备…".into(),
@@ -450,14 +466,22 @@ impl DevicitApp {
         self.layout_request = Some(serials);
     }
 
+    fn ready_visible_serials(&self) -> Vec<String> {
+        self.visible_serials
+            .iter()
+            .filter(|s| self.pane_has_frame(s))
+            .cloned()
+            .collect()
+    }
+
     fn maybe_request_ready_layout(&mut self) {
-        let mut target = self.layout_serials.clone();
-        for serial in &self.visible_serials {
-            if !target.iter().any(|s| s == serial) && self.pane_has_frame(serial) {
-                target.push(serial.clone());
-            }
-        }
-        if target != self.layout_serials {
+        let target = self.ready_visible_serials();
+        let active = self
+            .pending_layout
+            .as_ref()
+            .map(|p| &p.serials)
+            .unwrap_or(&self.layout_serials);
+        if &target != active {
             self.request_layout(target);
         }
     }
@@ -475,6 +499,7 @@ impl DevicitApp {
         platform: Platform,
         cx: &mut Context<Self>,
     ) {
+        self.closing_serials.remove(&serial);
         if let Some(pane) = self.panes.get_mut(&serial) {
             pane.device_name = name;
             pane.platform = platform;
@@ -482,7 +507,9 @@ impl DevicitApp {
             if !self.visible_serials.iter().any(|s| s == &serial) {
                 self.visible_serials.push(serial.clone());
             }
-            self.focused_serial = Some(serial.clone());
+            if self.layout_serials.is_empty() || self.layout_serials.iter().any(|s| s == &serial) {
+                self.focused_serial = Some(serial.clone());
+            }
             self.maybe_request_ready_layout();
             return;
         }
@@ -525,11 +552,13 @@ impl DevicitApp {
         if !self.visible_serials.iter().any(|s| s == &serial) {
             self.visible_serials.push(serial.clone());
         }
-        self.focused_serial = Some(serial);
+        if self.layout_serials.is_empty() {
+            self.focused_serial = Some(serial);
+        }
         self.add_picker_open = false;
     }
 
-    fn drop_pane(&mut self, serial: &str, reason: String) {
+    fn remove_pane_immediately(&mut self, serial: &str) {
         if let Some(pane) = self.panes.get_mut(serial) {
             pane.pointer.reset();
             pane.pointer.set_enabled(false);
@@ -538,12 +567,13 @@ impl DevicitApp {
         self._input_subs.remove(serial);
         self.visible_serials.retain(|s| s != serial);
         self.locked_pane_widths.remove(serial);
+        self.closing_serials.remove(serial);
         if self.focused_serial.as_deref() == Some(serial) {
             self.focused_serial = self
                 .layout_serials
                 .iter()
                 .rev()
-                .find(|s| s.as_str() != serial)
+                .find(|s| s.as_str() != serial && !self.closing_serials.contains(*s))
                 .cloned()
                 .or_else(|| self.visible_serials.last().cloned());
         }
@@ -553,76 +583,67 @@ impl DevicitApp {
         if self.vol_hold.as_ref().map(|(s, _, _, _)| s.as_str()) == Some(serial) {
             self.vol_hold = None;
         }
-        if self.visible_serials.is_empty() {
-            self.layout_serials.clear();
-            self.pending_layout = None;
-            self.locked_pane_widths.clear();
-            self.closing_last = None;
-            self.set_system_cursor_hidden(false);
-            self.status = reason;
-            self.add_picker_open = false;
-            self.request_layout(Vec::new());
-        } else if self.layout_serials.iter().any(|s| s == serial) {
-            let old_count = self.layout_serials.len().max(1) as f32;
-            self.layout_serials.retain(|s| s != serial);
-            self.lock_remaining_widths(old_count);
-            self.request_layout(self.visible_serials.clone());
+    }
+
+    fn begin_close_pane(&mut self, serial: &str, reason: String) {
+        if self.closing_serials.contains(serial) {
+            return;
+        }
+        if let Some(pane) = self.panes.get_mut(serial) {
+            pane.pointer.reset();
+            pane.pointer.set_enabled(false);
+            pane.status = reason.clone();
+        }
+        if self.dragging_serial.as_deref() == Some(serial) {
+            self.dragging_serial = None;
+        }
+        if self.vol_hold.as_ref().map(|(s, _, _, _)| s.as_str()) == Some(serial) {
+            self.vol_hold = None;
+        }
+        self.visible_serials.retain(|s| s != serial);
+
+        let in_layout = self.layout_serials.iter().any(|s| s == serial);
+        if in_layout {
+            self.closing_serials.insert(serial.to_string());
+            if self.visible_serials.is_empty() {
+                self.close_status = Some(reason);
+            }
+            let target = self.ready_visible_serials();
+            self.request_layout(target);
         } else {
+            if let Some(pending) = &mut self.pending_layout {
+                pending.serials.retain(|s| s != serial);
+            }
+            self.remove_pane_immediately(serial);
+            if self.visible_serials.is_empty() {
+                self.set_system_cursor_hidden(false);
+                self.status = reason;
+                self.add_picker_open = false;
+            }
             self.maybe_request_ready_layout();
         }
     }
 
-    fn lock_remaining_widths(&mut self, old_count: f32) {
-        self.locked_pane_widths.clear();
-        let fallback = if self.last_viewport_w > 1.0 {
-            (self.last_viewport_w / old_count.max(1.0)).max(1.0)
-        } else {
-            320.0
-        };
-        for remain in self.layout_serials.clone() {
-            let width = self
-                .panes
-                .get(&remain)
-                .map(|p| p.pane_width())
-                .filter(|w| *w > 1.0)
-                .unwrap_or(fallback);
-            self.locked_pane_widths.insert(remain, width);
-        }
-    }
-
-    fn begin_close_last(&mut self, serial: &str) {
-        self.closing_last = Some(serial.to_string());
-        let old_count = self.layout_serials.len().max(1) as f32;
-        self.lock_remaining_widths(old_count);
-        self.request_layout(Vec::new());
-    }
-
     fn finish_closed_panes(&mut self) {
-        if let Some(serial) = self.closing_last.take() {
-            if let Some(pane) = self.panes.get_mut(&serial) {
-                pane.pointer.reset();
-                pane.pointer.set_enabled(false);
-            }
-            self.panes.remove(&serial);
-            self._input_subs.remove(&serial);
-            self.visible_serials.retain(|s| s != &serial);
-            self.locked_pane_widths.remove(&serial);
-            if self.focused_serial.as_deref() == Some(serial.as_str()) {
-                self.focused_serial = self.visible_serials.last().cloned();
-            }
-            if self.dragging_serial.as_deref() == Some(serial.as_str()) {
-                self.dragging_serial = None;
-            }
-            if self.vol_hold.as_ref().map(|(s, _, _, _)| s.as_str()) == Some(serial.as_str()) {
-                self.vol_hold = None;
-            }
+        let finished: Vec<String> = self
+            .closing_serials
+            .iter()
+            .filter(|s| !self.layout_serials.iter().any(|layout| layout == *s))
+            .cloned()
+            .collect();
+        for serial in finished {
+            self.remove_pane_immediately(&serial);
+        }
+        if self.layout_serials.is_empty() && self.visible_serials.is_empty() {
             self.set_system_cursor_hidden(false);
-            self.status = "已断开".into();
+            if let Some(reason) = self.close_status.take() {
+                self.status = reason;
+            }
             self.add_picker_open = false;
         }
     }
 
-    fn tick(&mut self, cx: &mut Context<Self>) {
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let events: Vec<UiEvent> = self.session.events.lock().drain(..).collect();
         let mut dirty = !events.is_empty();
         for event in events {
@@ -667,12 +688,12 @@ impl DevicitApp {
                             pane.surface_view.update(cx, |v, cx| v.clear_frame(cx));
                             pane.status = reason;
                         }
-                    } else if self.closing_last.as_deref() == Some(serial.as_str()) {
+                    } else if self.closing_serials.contains(&serial) {
                         if let Some(pane) = self.panes.get_mut(&serial) {
                             pane.status = reason;
                         }
                     } else {
-                        self.drop_pane(&serial, reason);
+                        self.begin_close_pane(&serial, reason);
                     }
                 }
                 UiEvent::Fps { serial, fps } => {
@@ -729,6 +750,9 @@ impl DevicitApp {
         let mut need_ready_layout = false;
         let mut need_fit = false;
         for (serial, pane) in &mut self.panes {
+            if self.closing_serials.contains(serial) {
+                continue;
+            }
             if let Some(frame) = pane.mailbox.take_if_newer(&mut pane.last_frame_seq) {
                 let width = frame.width;
                 let height = frame.height;
@@ -738,14 +762,17 @@ impl DevicitApp {
                 if width != prev_w || height != prev_h {
                     pane.frame_w = width;
                     pane.frame_h = height;
-                    dirty = true;
+                    let in_layout = self.layout_serials.iter().any(|s| s == serial);
+                    if in_layout {
+                        dirty = true;
+                    }
                     if width > 0 && height > 0 {
                         let orientation_changed = prev_w > 0
                             && prev_h > 0
                             && ((width > height) != (prev_w > prev_h));
                         if !pane.did_initial_fit || orientation_changed {
                             pane.did_initial_fit = true;
-                            if self.layout_serials.iter().any(|s| s == serial) {
+                            if in_layout {
                                 need_fit = true;
                             }
                         }
@@ -760,7 +787,6 @@ impl DevicitApp {
         }
         if need_ready_layout {
             self.maybe_request_ready_layout();
-            dirty = true;
         }
 
         if let Some(changed_at) = self.pending_geom_save {
@@ -805,7 +831,7 @@ impl DevicitApp {
             }
         }
 
-        if self.layout_request.is_some() || self.pending_layout.is_some() {
+        if self.sync_layout_transition(window, cx) {
             dirty = true;
         }
 
@@ -830,12 +856,14 @@ impl DevicitApp {
         self.session.send_input(serial, event);
     }
 
-    fn hide_pane(&mut self, serial: &str) {
+    fn hide_pane(&mut self, serial: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.send(CommandMsg::Stop(serial.to_string()));
-        if self.visible_serials.len() == 1 && self.visible_serials.iter().any(|s| s == serial) {
-            self.begin_close_last(serial);
+        self.begin_close_pane(serial, "已断开".into());
+        let committed = self.sync_layout_transition(window, cx);
+        if committed || self.pending_layout.is_none() {
+            cx.notify();
         } else {
-            self.drop_pane(serial, "已断开".into());
+            self.fast_tick.store(true, Ordering::Relaxed);
         }
     }
 
@@ -865,7 +893,7 @@ impl DevicitApp {
         cx: &App,
     ) -> Option<(f32, f32)> {
         if serials.is_empty() {
-            return Some(Self::empty_window_size(cx));
+            return Some(Self::empty_window_size(window, cx));
         }
         let panes: Vec<(u32, u32)> = serials
             .iter()
@@ -875,12 +903,12 @@ impl DevicitApp {
             return None;
         }
         let chrome_h = self.chrome_height_for(serials);
-        let display_size = cx
-            .primary_display()
-            .map(|d| d.bounds().size)
+        let display = window.display(cx).or_else(|| cx.primary_display());
+        let display_size = display
+            .map(|d| d.visible_bounds().size)
             .unwrap_or(size(px(1440.), px(900.)));
-        let max_w = (f32::from(display_size.width) * 0.92).max(520.0);
-        let max_h = (f32::from(display_size.height) * 0.88).max(540.0);
+        let max_w = (f32::from(display_size.width) * 0.96).floor().max(520.0);
+        let max_h = (f32::from(display_size.height) * 0.96).floor().max(540.0);
 
         let cur = window.viewport_size();
         let any_landscape = panes.iter().any(|(w, h)| *w as f32 / *h as f32 > 1.0);
@@ -891,7 +919,7 @@ impl DevicitApp {
             target_h = (max_h * 0.64).max(460.0);
         }
         let mut video_h = (target_h - chrome_h).max(240.0);
-        let rails = RAIL_WIDTH * panes.len() as f32;
+        let rails = RAIL_WIDTH * panes.len() as f32 + panes.len().saturating_sub(1) as f32;
         let mut target_w = panes
             .iter()
             .map(|(w, h)| video_h * (*w as f32 / *h as f32))
@@ -899,24 +927,26 @@ impl DevicitApp {
             + rails;
 
         if target_w > max_w {
-            target_w = max_w.floor();
+            target_w = max_w;
             let video_budget = (target_w - rails).max(160.0);
             let aspect_sum: f32 = panes.iter().map(|(w, h)| *w as f32 / *h as f32).sum();
             video_h = (video_budget / aspect_sum.max(0.1)).max(240.0);
             target_h = (video_h + chrome_h).round().clamp(360.0, max_h);
         }
-        let min_w = (280.0 * panes.len() as f32).max(320.0);
-        target_w = target_w.max(min_w);
+        let min_w = (280.0 * panes.len() as f32).min(max_w).max(320.0);
+        target_w = target_w.round().clamp(min_w, max_w);
+        target_h = target_h.round().clamp(360.0, max_h);
         Some((target_w, target_h))
     }
 
-    fn empty_window_size(cx: &App) -> (f32, f32) {
-        let display = cx.primary_display();
+    fn empty_window_size(window: &Window, cx: &App) -> (f32, f32) {
+        let display = window.display(cx).or_else(|| cx.primary_display());
         let height = display
-            .map(|d| (f32::from(d.bounds().size.height) * 0.78).clamp(640.0, 880.0))
-            .unwrap_or(800.0);
+            .map(|d| (f32::from(d.visible_bounds().size.height) * 0.82).clamp(640.0, 880.0))
+            .unwrap_or(800.0)
+            .round();
         let video_h = (height - TITLEBAR_HEIGHT - FOOTER_HEIGHT).max(400.0);
-        let width = (video_h * 0.45 + RAIL_WIDTH).clamp(360.0, 520.0);
+        let width = (video_h * 0.45 + RAIL_WIDTH).clamp(360.0, 520.0).round();
         (width, height)
     }
 
@@ -938,67 +968,99 @@ impl DevicitApp {
         } else {
             (viewport_w / self.layout_serials.len() as f32).max(1.0)
         };
-        for serial in &self.layout_serials {
+        for (idx, serial) in self.layout_serials.iter().enumerate() {
+            let split_border = if idx > 0 { 1.0 } else { 0.0 };
             let width = self
                 .panes
                 .get(serial)
                 .map(|p| p.pane_width())
                 .filter(|w| *w > 1.0)
+                .map(|w| w + split_border)
                 .unwrap_or(fallback);
             self.locked_pane_widths.insert(serial.clone(), width);
         }
     }
 
-    fn viewport_matches(window: &Window, target_w: f32, target_h: f32) -> bool {
-        let cur = window.viewport_size();
-        (f32::from(cur.width) - target_w).abs() <= 8.0
-            && (f32::from(cur.height) - target_h).abs() <= 8.0
-    }
+    fn commit_pending_layout(&mut self) -> bool {
+        let Some(pending) = self.pending_layout.take() else {
+            return false;
+        };
+        let prev = std::mem::replace(&mut self.layout_serials, pending.serials);
+        let newly_added = self
+            .layout_serials
+            .iter()
+            .rev()
+            .find(|s| !prev.iter().any(|p| p == *s))
+            .cloned();
 
-    fn commit_pending_layout(&mut self) {
-        if let Some(pending) = self.pending_layout.take() {
-            self.layout_serials = pending.serials;
-            if self.layout_serials.is_empty() {
-                self.finish_closed_panes();
-            } else if self
-                .focused_serial
-                .as_ref()
-                .map(|s| !self.layout_serials.iter().any(|layout| layout == s))
-                .unwrap_or(true)
-            {
-                self.focused_serial = self.layout_serials.last().cloned();
-            }
+        self.finish_closed_panes();
+
+        if let Some(added) = newly_added {
+            self.focused_serial = Some(added.clone());
+            self.pending_focus_video = Some(added);
+        } else if self
+            .focused_serial
+            .as_ref()
+            .map(|s| !self.layout_serials.iter().any(|layout| layout == s))
+            .unwrap_or(true)
+        {
+            self.focused_serial = self.layout_serials.last().cloned();
             if let Some(serial) = self.focused_serial.clone() {
                 self.pending_focus_video = Some(serial);
             }
         }
         self.locked_pane_widths.clear();
-        self.layout_request = None;
+        true
     }
 
-    fn sync_layout_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.last_viewport_w = f32::from(window.viewport_size().width);
+    fn sync_layout_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut committed = false;
         if let Some(pending) = &self.pending_layout {
-            if Self::viewport_matches(window, pending.target_w, pending.target_h)
-                || pending.started.elapsed() >= Duration::from_millis(350)
+            let cur = window.viewport_size();
+            let cur_w = f32::from(cur.width);
+            let cur_h = f32::from(cur.height);
+            let matches_target = (cur_w - pending.target_w).abs() <= 2.0
+                && (cur_h - pending.target_h).abs() <= 2.0;
+            if pending.resized
+                || matches_target
+                || pending.started.elapsed() >= Duration::from_millis(120)
             {
-                self.commit_pending_layout();
+                committed |= self.commit_pending_layout();
             } else {
-                window.resize(size(px(pending.target_w), px(pending.target_h)));
-                return;
+                return false;
             }
         }
 
         let Some(target) = self.layout_request.clone() else {
-            return;
+            return committed;
         };
         let Some((target_w, target_h)) = self.target_window_size(&target, window, cx) else {
-            return;
+            return committed;
         };
-        if target == self.layout_serials && Self::viewport_matches(window, target_w, target_h) {
-            self.layout_request = None;
+        self.layout_request = None;
+
+        let cur = window.viewport_size();
+        let cur_w = f32::from(cur.width);
+        let cur_h = f32::from(cur.height);
+        let needs_resize = (cur_w - target_w).abs() > 1.5 || (cur_h - target_h).abs() > 1.5;
+
+        if target == self.layout_serials && !needs_resize {
             self.locked_pane_widths.clear();
-            return;
+            return committed;
+        }
+
+        if !needs_resize {
+            self.pending_layout = Some(PendingLayout {
+                serials: target,
+                target_w,
+                target_h,
+                start_w: cur_w,
+                start_h: cur_h,
+                resized: true,
+                started: Instant::now(),
+            });
+            committed |= self.commit_pending_layout();
+            return committed;
         }
 
         if self.locked_pane_widths.is_empty() {
@@ -1009,13 +1071,12 @@ impl DevicitApp {
             serials: target,
             target_w,
             target_h,
+            start_w: cur_w,
+            start_h: cur_h,
+            resized: false,
             started: Instant::now(),
         });
-        self.layout_request = None;
-
-        if Self::viewport_matches(window, target_w, target_h) {
-            self.commit_pending_layout();
-        }
+        committed
     }
 
     fn pane_at_video(&self, pos: Point<Pixels>) -> Option<String> {
@@ -1699,6 +1760,13 @@ impl DevicitApp {
         let ime_open = self.panes.get(serial).map(|p| p.ime_open).unwrap_or(false);
         let focused = self.focused_serial.as_deref() == Some(serial);
         let locked_width = self.locked_pane_widths.get(serial).copied();
+        let aspect = self
+            .panes
+            .get(serial)
+            .filter(|p| p.frame_w > 0 && p.frame_h > 0)
+            .map(|p| (p.frame_w as f32 / p.frame_h as f32).clamp(0.25, 4.0))
+            .unwrap_or(0.45);
+        let fixed_chrome = RAIL_WIDTH + if split { 1.0 } else { 0.0 };
 
         div()
             .id(SharedString::from(format!("pane-{serial}")))
@@ -1710,7 +1778,12 @@ impl DevicitApp {
                     .flex_none()
                     .flex_shrink_0()
             })
-            .when(locked_width.is_none(), |el| el.flex_1().min_w_0())
+            .when(locked_width.is_none(), |el| {
+                el.flex_basis(px(fixed_chrome))
+                    .flex_grow(aspect)
+                    .flex_shrink(1.0)
+                    .min_w_0()
+            })
             .h_full()
             .flex()
             .flex_col()
@@ -1791,9 +1864,8 @@ impl DevicitApp {
                     .cursor_pointer()
                     .bg(theme::bg_surface())
                     .hover(|s| s.bg(theme::bg_hover()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.hide_pane(&serial_hide);
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.hide_pane(&serial_hide, window, cx);
                     }))
                     .child(
                         svg()
