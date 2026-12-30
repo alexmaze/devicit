@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use crate::control::{
 use crate::hdc;
 use crate::input::InputEvent;
 
+#[cfg(test)]
 const HEAD: &str = "_uitestkit_rpc_message_head_";
 const TAIL: &str = "_uitestkit_rpc_message_tail_";
 const MODULE: &str = "com.ohos.devicetest.hypiumApiHelper";
@@ -35,6 +37,9 @@ pub struct HarmonyInput {
     screen_w: u16,
     screen_h: u16,
     fallback_touch: bool,
+    read_buf: Vec<u8>,
+    gesture_buf: String,
+    current_timeout: Duration,
 }
 
 impl HarmonyInput {
@@ -53,6 +58,9 @@ impl HarmonyInput {
             screen_w,
             screen_h,
             fallback_touch: false,
+            read_buf: Vec::with_capacity(4096),
+            gesture_buf: String::with_capacity(160),
+            current_timeout: HYPIUM_TIMEOUT,
         };
         input.reconnect(port)?;
         Ok(input)
@@ -66,6 +74,8 @@ impl HarmonyInput {
         stream.set_write_timeout(Some(HYPIUM_TIMEOUT))?;
         self.stream = Some(stream);
         self.driver = None;
+        self.read_buf.clear();
+        self.current_timeout = HYPIUM_TIMEOUT;
         let _ = self.ensure_driver();
         Ok(())
     }
@@ -122,9 +132,14 @@ impl HarmonyInput {
                 }
                 self.gesture("AxisStop", x, y)
             }
-            InputEvent::Key { keycode, .. } | InputEvent::KeyClick(keycode) => {
-                self.key_click(keycode)
+            InputEvent::Key { action, keycode } => {
+                if action == ACTION_DOWN {
+                    self.key_click(keycode)
+                } else {
+                    Ok(())
+                }
             }
+            InputEvent::KeyClick(keycode) => self.key_click(keycode),
             InputEvent::Text(text) | InputEvent::Paste(text) => self.input_text(&text),
             InputEvent::Back => self.key_click(KEYCODE_BACK),
             InputEvent::Recents => self.recents(),
@@ -133,15 +148,13 @@ impl HarmonyInput {
     }
 
     fn gesture(&mut self, api: &str, x: i32, y: i32) -> Result<()> {
-        let payload = json!({
-            "module": MODULE,
-            "method": "Gestures",
-            "params": {
-                "api": api,
-                "args": { "x": x, "y": y }
-            }
-        });
-        if self.send_raw(&payload.to_string()).is_ok() {
+        self.gesture_buf.clear();
+        let _ = write!(
+            &mut self.gesture_buf,
+            r#"{{"module":"{}","method":"Gestures","params":{{"api":"{}","args":{{"x":{},"y":{}}}}}}}"#,
+            MODULE, api, x, y
+        );
+        if self.send_raw_gesture().is_ok() {
             return Ok(());
         }
         self.shell_fallback_touch(api, x, y)
@@ -272,6 +285,7 @@ impl HarmonyInput {
 
     fn hypium_raw(&mut self, api: &str, this: Option<&str>, args: Value) -> Result<Value> {
         self.drain_pending();
+        self.set_read_timeout(HYPIUM_TIMEOUT)?;
         let request_id = format!("{:0>20}", self.next_id);
         self.next_id += 1;
         let request = json!({
@@ -299,12 +313,15 @@ impl HarmonyInput {
         Ok(response.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    fn send_raw(&mut self, payload: &str) -> Result<()> {
-        self.write_all(payload.as_bytes())?;
+    fn send_raw_gesture(&mut self) -> Result<()> {
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| anyhow!("uitest 未连接"))?;
+        stream.write_all(self.gesture_buf.as_bytes())?;
+        stream.flush()?;
         self.set_read_timeout(GESTURE_TIMEOUT)?;
-        let result = self.read_response();
-        let _ = self.set_read_timeout(HYPIUM_TIMEOUT);
-        match result {
+        match self.read_response() {
             Ok(_) => Ok(()),
             Err(err) => {
                 self.drain_pending();
@@ -314,18 +331,24 @@ impl HarmonyInput {
     }
 
     fn set_read_timeout(&mut self, timeout: Duration) -> Result<()> {
+        if self.current_timeout == timeout {
+            return Ok(());
+        }
         let stream = self
             .stream
             .as_mut()
             .ok_or_else(|| anyhow!("uitest 未连接"))?;
         stream.set_read_timeout(Some(timeout))?;
+        self.current_timeout = timeout;
         Ok(())
     }
 
     fn drain_pending(&mut self) {
+        self.read_buf.clear();
         let Some(stream) = self.stream.as_mut() else {
             return;
         };
+        let prev = self.current_timeout;
         let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
         let mut chunk = [0u8; 4096];
         loop {
@@ -335,7 +358,7 @@ impl HarmonyInput {
                 Err(_) => break,
             }
         }
-        let _ = stream.set_read_timeout(Some(HYPIUM_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(prev));
     }
 
     fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
@@ -349,35 +372,46 @@ impl HarmonyInput {
     }
 
     fn read_response(&mut self) -> Result<Value> {
-        let stream = self
-            .stream
-            .as_mut()
-            .ok_or_else(|| anyhow!("uitest 未连接"))?;
-        let mut buf = Vec::new();
+        if let Some((value, consumed)) = parse_uitest_payload_with_len(&self.read_buf) {
+            self.read_buf.drain(..consumed);
+            return Ok(value);
+        }
         let mut chunk = [0u8; 4096];
         loop {
+            let stream = self
+                .stream
+                .as_mut()
+                .ok_or_else(|| anyhow!("uitest 未连接"))?;
             match stream.read(&mut chunk) {
                 Ok(0) => bail!("uitest 连接已断开"),
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => self.read_buf.extend_from_slice(&chunk[..n]),
                 Err(err)
                     if err.kind() == std::io::ErrorKind::WouldBlock
                         || err.kind() == std::io::ErrorKind::TimedOut =>
                 {
-                    if buf.is_empty() {
+                    if self.read_buf.is_empty() {
                         bail!("读取 uitest 响应超时");
                     }
                     break;
                 }
                 Err(err) => return Err(err.into()),
             }
-            if let Some(value) = parse_uitest_payload(&buf) {
+            if let Some((value, consumed)) = parse_uitest_payload_with_len(&self.read_buf) {
+                self.read_buf.drain(..consumed);
                 return Ok(value);
             }
-            if buf.len() > 1_000_000 {
+            if self.read_buf.len() > 1_000_000 {
+                self.read_buf.clear();
                 bail!("uitest 响应过大");
             }
         }
-        parse_uitest_payload(&buf).ok_or_else(|| anyhow!("无法解析 uitest 响应"))
+        if let Some((value, consumed)) = parse_uitest_payload_with_len(&self.read_buf) {
+            self.read_buf.drain(..consumed);
+            Ok(value)
+        } else {
+            self.read_buf.clear();
+            Err(anyhow!("无法解析 uitest 响应"))
+        }
     }
 
     fn shell_fallback_touch(&mut self, api: &str, x: i32, y: i32) -> Result<()> {
@@ -446,18 +480,23 @@ fn oriented_screen(frame_w: i32, frame_h: i32, screen_w: u16, screen_h: u16) -> 
     }
 }
 
+#[cfg(test)]
 pub fn parse_uitest_payload(buf: &[u8]) -> Option<Value> {
-    let text = String::from_utf8_lossy(buf);
-    let mut body = text.trim();
-    if let Some(rest) = body.strip_prefix(HEAD) {
-        body = rest;
+    parse_uitest_payload_with_len(buf).map(|(v, _)| v)
+}
+
+fn parse_uitest_payload_with_len(buf: &[u8]) -> Option<(Value, usize)> {
+    let text = std::str::from_utf8(buf).ok()?;
+    let json_start = text.find('{')?;
+    let json = first_json_object(&text[json_start..])?;
+    let value = serde_json::from_str(json).ok()?;
+    let mut consumed = json_start + json.len();
+    if let Some(after) = text.get(consumed..) {
+        if after.starts_with(TAIL) {
+            consumed += TAIL.len();
+        }
     }
-    if let Some(idx) = body.find(TAIL) {
-        body = &body[..idx];
-    }
-    let start = body.find('{')?;
-    let json = first_json_object(&body[start..])?;
-    serde_json::from_str(json).ok()
+    Some((value, consumed))
 }
 
 fn first_json_object(text: &str) -> Option<&str> {
@@ -553,6 +592,21 @@ mod tests {
             parse_uitest_payload(br#"{"result":null}{"result":2}"#).unwrap()["result"],
             Value::Null
         );
+    }
+
+    #[test]
+    fn parses_concatenated_responses_incrementally() {
+        let mut buf = format!(
+            "{HEAD}{{\"result\":1}}{TAIL}{HEAD}{{\"result\":2}}{TAIL}"
+        )
+        .into_bytes();
+        let (v1, n1) = parse_uitest_payload_with_len(&buf).unwrap();
+        assert_eq!(v1["result"], 1);
+        buf.drain(..n1);
+        let (v2, n2) = parse_uitest_payload_with_len(&buf).unwrap();
+        assert_eq!(v2["result"], 2);
+        buf.drain(..n2);
+        assert!(buf.is_empty());
     }
 
     #[test]

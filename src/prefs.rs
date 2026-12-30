@@ -1,11 +1,18 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use anyhow::Result;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::paths::{ensure_dir, prefs_path, support_dir};
+
+fn prefs_file_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QualityPreset {
@@ -160,11 +167,15 @@ impl Prefs {
 
     pub fn save(&self) -> Result<()> {
         ensure_dir(&support_dir())?;
-        fs::write(prefs_path(), serde_json::to_string_pretty(self)?)?;
+        let path = prefs_path();
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        fs::rename(&tmp, &path)?;
         Ok(())
     }
 
     pub fn save_window_geom(&self) -> Result<()> {
+        let _guard = prefs_file_lock().lock();
         let mut disk = Self::load();
         disk.window = self.window.clone();
         disk.layout_version = self.layout_version;
@@ -216,12 +227,14 @@ impl Prefs {
     }
 
     pub fn save_device_crosshair(&self, serial: &str) -> Result<()> {
+        let _guard = prefs_file_lock().lock();
         let mut disk = Self::load();
         disk.set_device_crosshair(serial, self.crosshair_for(serial));
         disk.save()
     }
 
     pub fn save_session_state(&self) -> Result<()> {
+        let _guard = prefs_file_lock().lock();
         let mut disk = Self::load();
         disk.quality = self.quality;
         disk.last_serial = self.last_serial.clone();

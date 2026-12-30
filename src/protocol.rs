@@ -1,7 +1,9 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use bytes::{Buf, BytesMut};
 
 pub const DEVICE_NAME_LEN: usize = 64;
 pub const CODEC_H264: u32 = 0x6832_3634;
@@ -44,36 +46,26 @@ pub enum VideoMessage {
 
 pub struct VideoStream {
     stream: TcpStream,
-    buf: Vec<u8>,
+    buf: BytesMut,
+    read_tmp: Vec<u8>,
 }
 
 impl VideoStream {
     pub fn new(stream: TcpStream) -> Result<Self> {
-        stream.set_nonblocking(true)?;
-        stream.set_read_timeout(None)?;
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_millis(200)))?;
         Ok(Self {
             stream,
-            buf: Vec::with_capacity(64 * 1024),
+            buf: BytesMut::with_capacity(256 * 1024),
+            read_tmp: vec![0u8; 64 * 1024],
         })
     }
 
-    fn fill(&mut self) -> io::Result<()> {
-        let mut tmp = [0u8; 64 * 1024];
-        loop {
-            match self.stream.read(&mut tmp) {
-                Ok(0) => {
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "视频流已结束"));
-                }
-                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-                Err(err) => return Err(err),
-            }
-        }
+    pub fn try_clone_shutdown(&self) -> io::Result<TcpStream> {
+        self.stream.try_clone()
     }
 
-    pub fn try_read_message(&mut self) -> Result<Option<VideoMessage>> {
-        self.fill().context("读取视频流失败")?;
+    fn parse_buffered(&mut self) -> Result<Option<VideoMessage>> {
         if self.buf.len() < 12 {
             return Ok(None);
         }
@@ -81,7 +73,7 @@ impl VideoStream {
         if pts_flags & PACKET_FLAG_SESSION != 0 {
             let width = u32::from_be_bytes(self.buf[4..8].try_into().unwrap());
             let height = u32::from_be_bytes(self.buf[8..12].try_into().unwrap());
-            self.buf.drain(..12);
+            self.buf.advance(12);
             return Ok(Some(VideoMessage::Session(SessionMeta { width, height })));
         }
         let size = u32::from_be_bytes(self.buf[8..12].try_into().unwrap()) as usize;
@@ -91,14 +83,40 @@ impl VideoStream {
         if self.buf.len() < 12 + size {
             return Ok(None);
         }
-        let data = self.buf[12..12 + size].to_vec();
-        self.buf.drain(..12 + size);
+        self.buf.advance(12);
+        let data = self.buf.split_to(size).to_vec();
         Ok(Some(VideoMessage::Packet(VideoPacket {
             config: pts_flags & PACKET_FLAG_CONFIG != 0,
             key_frame: pts_flags & PACKET_FLAG_KEY_FRAME != 0,
             pts_us: pts_flags & PTS_MASK,
             data,
         })))
+    }
+
+    /// Blocking read with a short socket timeout (returns Ok(None) on timeout so caller can check stop).
+    pub fn read_message_blocking(&mut self) -> Result<Option<VideoMessage>> {
+        if let Some(msg) = self.parse_buffered()? {
+            return Ok(Some(msg));
+        }
+        loop {
+            match self.stream.read(&mut self.read_tmp) {
+                Ok(0) => bail!("视频流已结束"),
+                Ok(n) => {
+                    self.buf.extend_from_slice(&self.read_tmp[..n]);
+                    if let Some(msg) = self.parse_buffered()? {
+                        return Ok(Some(msg));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::TimedOut =>
+                {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err).context("读取视频流失败"),
+            }
+        }
     }
 }
 

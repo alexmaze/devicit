@@ -1,4 +1,27 @@
+use std::sync::mpsc;
+
+use tokio::sync::mpsc as tokio_mpsc;
+
 use crate::control::{self, ACTION_DOWN, ACTION_UP};
+
+#[derive(Clone)]
+pub enum InputSender {
+    Std(mpsc::Sender<InputEvent>),
+    Tokio(tokio_mpsc::UnboundedSender<InputEvent>),
+}
+
+impl InputSender {
+    pub fn send(&self, event: InputEvent) {
+        match self {
+            Self::Std(tx) => {
+                let _ = tx.send(event);
+            }
+            Self::Tokio(tx) => {
+                let _ = tx.send(event);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum InputEvent {

@@ -1,7 +1,7 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ use crate::h264;
 use crate::harmony::{self, CaptureParams};
 use crate::harmony_input::HarmonyInput;
 use crate::hdc;
-use crate::input::InputEvent;
+use crate::input::{InputEvent, InputSender};
 use crate::protocol::VideoPacket;
 
 pub enum HarmonyEvent {
@@ -30,8 +30,9 @@ pub enum HarmonyEvent {
 
 pub struct HarmonySession {
     pub name: String,
-    events: Receiver<HarmonyEvent>,
-    input_tx: Sender<InputEvent>,
+    events: Option<Receiver<HarmonyEvent>>,
+    input_tx: Option<Sender<InputEvent>>,
+    grpc_port: Arc<AtomicU16>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -47,7 +48,9 @@ impl HarmonySession {
         let (input_tx, input_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let grpc_port = Arc::new(AtomicU16::new(0));
         let stop_thread = stop.clone();
+        let port_thread = grpc_port.clone();
         let hdc_owned = hdc.to_path_buf();
         let serial_owned = serial.to_string();
         let thread = thread::spawn(move || {
@@ -59,6 +62,7 @@ impl HarmonySession {
                 event_tx,
                 input_rx,
                 ready_tx,
+                port_thread,
                 stop_thread,
             ));
         });
@@ -66,18 +70,21 @@ impl HarmonySession {
         match ready_rx.recv_timeout(Duration::from_secs(40)) {
             Ok(Ok(name)) => Ok(Self {
                 name,
-                events: event_rx,
-                input_tx,
+                events: Some(event_rx),
+                input_tx: Some(input_tx),
+                grpc_port,
                 stop,
                 thread: Some(thread),
             }),
             Ok(Err(err)) => {
                 stop.store(true, Ordering::Relaxed);
+                drop(input_tx);
                 let _ = thread.join();
                 Err(anyhow!(err))
             }
             Err(RecvTimeoutError::Timeout) => {
                 stop.store(true, Ordering::Relaxed);
+                drop(input_tx);
                 bail!("启动 HarmonyOS 投屏超时");
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -87,19 +94,36 @@ impl HarmonySession {
     }
 
     pub fn send(&self, event: InputEvent) {
-        let _ = self.input_tx.send(event);
+        if let Some(ref tx) = self.input_tx {
+            let _ = tx.send(event);
+        }
     }
 
-    pub fn input_sender(&self) -> Sender<InputEvent> {
-        self.input_tx.clone()
+    pub fn input_sender(&self) -> Option<InputSender> {
+        self.input_tx.clone().map(InputSender::Std)
     }
 
+    pub fn request_idr(&self) {
+        let port = self.grpc_port.load(Ordering::Relaxed);
+        if port != 0 {
+            runtime().spawn(async move {
+                let _ = request_idr(port).await;
+            });
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn try_recv(&self) -> Option<HarmonyEvent> {
-        self.events.try_recv().ok()
+        self.events.as_ref().and_then(|rx| rx.try_recv().ok())
+    }
+
+    pub fn take_events(&mut self) -> Option<Receiver<HarmonyEvent>> {
+        self.events.take()
     }
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.input_tx.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -132,6 +156,7 @@ struct Started {
     input: HarmonyInput,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     hdc_path: PathBuf,
     serial: String,
@@ -140,10 +165,12 @@ async fn run_session(
     events: Sender<HarmonyEvent>,
     input_rx: Receiver<InputEvent>,
     ready_tx: Sender<Result<String, String>>,
+    grpc_port_slot: Arc<AtomicU16>,
     stop: Arc<AtomicBool>,
 ) {
     match start_capture(&hdc_path, &serial, &fallback_name, quality).await {
         Ok(started) => {
+            grpc_port_slot.store(started.grpc_port, Ordering::Relaxed);
             let _ = ready_tx.send(Ok(started.name.clone()));
             if let Err(err) = pump_session(started, events.clone(), input_rx, stop, &hdc_path, &serial)
                 .await
@@ -152,6 +179,7 @@ async fn run_session(
             } else {
                 let _ = events.send(HarmonyEvent::Ended("连接已断开".into()));
             }
+            grpc_port_slot.store(0, Ordering::Relaxed);
             cleanup(&hdc_path, &serial);
         }
         Err(err) => {
@@ -178,9 +206,12 @@ async fn start_capture(
     start_uitest(hdc_path, serial).await?;
     let params = CaptureParams::from_quality(quality);
     let mut last_err = anyhow!("无法启动投屏扩展");
-    for server in harmony::server_candidates(&version) {
+    for server in harmony::server_candidates_for(serial, &version) {
         match start_with_server(hdc_path, serial, fallback_name, unix, params, server).await {
-            Ok(started) => return Ok(started),
+            Ok(started) => {
+                harmony::remember_working_server(serial, server);
+                return Ok(started);
+            }
             Err(err) => {
                 log::warn!("harmony server {server} failed: {err}");
                 last_err = err;
@@ -189,12 +220,14 @@ async fn start_capture(
             }
         }
     }
+    harmony::invalidate_push_cache(serial);
     Err(last_err)
 }
 
 async fn start_uitest(hdc_path: &Path, serial: &str) -> Result<()> {
     let _ = hdc::shell_args(hdc_path, serial, &["uitest", "start-daemon", "singleness"]);
     let deadline = Instant::now() + Duration::from_secs(6);
+    let mut poll_ms = 50u64;
     while Instant::now() < deadline {
         let out = hdc::shell(
             hdc_path,
@@ -205,7 +238,8 @@ async fn start_uitest(hdc_path: &Path, serial: &str) -> Result<()> {
         if out.contains("uitest_socket") {
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        poll_ms = (poll_ms + 30).min(160);
     }
     bail!("无法启动 uitest 控制通道")
 }
@@ -216,7 +250,7 @@ async fn start_with_server(
     fallback_name: &str,
     unix: bool,
     params: CaptureParams,
-    server: &str,
+    server: &'static str,
 ) -> Result<Started> {
     harmony::push_server(hdc_path, serial, server)?;
     let args = params.daemon_args(unix);
@@ -233,6 +267,7 @@ async fn start_with_server(
     if unix {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut ready = false;
+        let mut poll_ms = 50u64;
         while Instant::now() < deadline {
             let sockets = hdc::shell(
                 hdc_path,
@@ -244,7 +279,8 @@ async fn start_with_server(
                 ready = true;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+            poll_ms = (poll_ms + 30).min(160);
         }
         if !ready {
             bail!("投屏扩展 {server} 未能启动");
@@ -323,22 +359,27 @@ async fn pump_session(
 
     let input_stop = stop.clone();
     let mut input = started.input;
-    let input_thread = thread::spawn(move || {
-        while !input_stop.load(Ordering::Relaxed) {
-            let first = match input_rx.recv_timeout(Duration::from_millis(8)) {
-                Ok(event) => event,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => break,
-            };
-            let mut batch = vec![first];
-            while let Ok(event) = input_rx.try_recv() {
-                batch.push(event);
+    let input_thread = thread::Builder::new()
+        .name("devicit-harmony-input".into())
+        .spawn(move || {
+            while !input_stop.load(Ordering::Relaxed) {
+                let first = match input_rx.recv() {
+                    Ok(event) => event,
+                    Err(_) => break,
+                };
+                if input_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut batch = vec![first];
+                while let Ok(event) = input_rx.try_recv() {
+                    batch.push(event);
+                }
+                for event in coalesce_input_batch(batch) {
+                    input.handle(event);
+                }
             }
-            for event in coalesce_input_batch(batch) {
-                input.handle(event);
-            }
-        }
-    });
+        })
+        .expect("spawn harmony input thread");
 
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut got_frame = false;
@@ -350,8 +391,12 @@ async fn pump_session(
         "uitest uiInput click 10 10",
     );
 
+    let mut check_interval = tokio::time::interval(Duration::from_millis(100));
+    check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     while !stop.load(Ordering::Relaxed) {
         tokio::select! {
+            biased;
             packet = packet_rx.recv() => {
                 match packet {
                     Some(data) => {
@@ -365,12 +410,13 @@ async fn pump_session(
                     None => break,
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(8)) => {}
-        }
-        if !got_frame && Instant::now() > deadline {
-            let _ = request_idr(started.grpc_port).await;
-            if Instant::now() > deadline + Duration::from_secs(4) {
-                bail!("等待 HarmonyOS 画面超时。请点亮并解锁屏幕后重试");
+            _ = check_interval.tick() => {
+                if !got_frame && Instant::now() > deadline {
+                    let _ = request_idr(started.grpc_port).await;
+                    if Instant::now() > deadline + Duration::from_secs(4) {
+                        bail!("等待 HarmonyOS 画面超时。请点亮并解锁屏幕后重试");
+                    }
+                }
             }
         }
     }
@@ -399,6 +445,35 @@ fn coalesce_input_batch(batch: Vec<InputEvent>) -> Vec<InputEvent> {
     for event in batch {
         if is_touch_move(&event) && out.last().is_some_and(is_touch_move) {
             out.pop();
+            out.push(event);
+            continue;
+        }
+        if let InputEvent::Scroll {
+            x,
+            y,
+            width,
+            height,
+            h,
+            v,
+        } = event
+        {
+            if let Some(InputEvent::Scroll {
+                x: lx,
+                y: ly,
+                width: lw,
+                height: lh,
+                h: lh_delta,
+                v: lv_delta,
+            }) = out.last_mut()
+            {
+                *lx = x;
+                *ly = y;
+                *lw = width;
+                *lh = height;
+                *lh_delta += h;
+                *lv_delta += v;
+                continue;
+            }
         }
         out.push(event);
     }
@@ -659,9 +734,23 @@ fn skip_field(buf: &[u8], i: &mut usize, wire: u8) -> Result<()> {
 }
 
 fn packets_from_annexb(data: &[u8], saw_config: &mut bool) -> Vec<VideoPacket> {
-    let mut packets = Vec::new();
-    let (sps, pps) = h264::extract_sps_pps(data);
-    if sps.is_some() || pps.is_some() {
+    let mut packets = Vec::with_capacity(2);
+    let nals = h264::split_nals(data);
+    let mut has_config = false;
+    let mut key = false;
+    let mut has_slice = false;
+    for nal in nals {
+        match h264::nal_type(nal) {
+            7 | 8 => has_config = true,
+            5 => {
+                key = true;
+                has_slice = true;
+            }
+            1 => has_slice = true,
+            _ => {}
+        }
+    }
+    if has_config {
         packets.push(VideoPacket {
             config: true,
             key_frame: false,
@@ -670,12 +759,6 @@ fn packets_from_annexb(data: &[u8], saw_config: &mut bool) -> Vec<VideoPacket> {
         });
         *saw_config = true;
     }
-    let key = h264::split_nals(data)
-        .iter()
-        .any(|nal| matches!(nal.first().map(|b| b & 0x1f), Some(5)));
-    let has_slice = h264::sample_nals(data).iter().any(|nal| {
-        matches!(nal.first().map(|b| b & 0x1f), Some(1 | 5))
-    });
     if has_slice || (!*saw_config && !data.is_empty()) {
         packets.push(VideoPacket {
             config: false,
@@ -714,11 +797,13 @@ async fn wait_for_socket(hdc_path: &Path, serial: &str, unix: bool) -> Result<()
 
 async fn wait_for_tcp(port: u16) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(6);
+    let mut poll_ms = 40u64;
     while Instant::now() < deadline {
         if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        poll_ms = (poll_ms + 30).min(120);
     }
     bail!("本地转发端口 {port} 未就绪")
 }

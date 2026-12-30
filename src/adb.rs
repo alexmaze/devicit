@@ -1,9 +1,26 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
+use parking_lot::Mutex;
 
 use crate::prefs::Prefs;
+
+static SERVER_STARTED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Default)]
+struct AdbCache {
+    sdk: HashMap<String, u32>,
+    pushed_server: HashSet<String>,
+}
+
+fn adb_cache() -> &'static Mutex<AdbCache> {
+    static CACHE: OnceLock<Mutex<AdbCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(AdbCache::default()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceState {
@@ -116,8 +133,21 @@ pub fn run_adb(adb: &Path, serial: Option<&str>, args: &[&str]) -> Result<String
 }
 
 pub fn list_devices(adb: &Path) -> Result<Vec<AdbDevice>> {
-    let _ = run_adb(adb, None, &["start-server"]);
-    let output = run_adb(adb, None, &["devices", "-l"])?;
+    if !SERVER_STARTED.load(Ordering::Relaxed) {
+        if run_adb(adb, None, &["start-server"]).is_ok() {
+            SERVER_STARTED.store(true, Ordering::Relaxed);
+        }
+    }
+    let output = match run_adb(adb, None, &["devices", "-l"]) {
+        Ok(out) => out,
+        Err(_) => {
+            SERVER_STARTED.store(false, Ordering::Relaxed);
+            let _ = run_adb(adb, None, &["start-server"]);
+            let out = run_adb(adb, None, &["devices", "-l"])?;
+            SERVER_STARTED.store(true, Ordering::Relaxed);
+            out
+        }
+    };
     let mut devices = Vec::new();
     for line in output.lines().skip(1) {
         let line = line.trim();
@@ -156,18 +186,38 @@ pub fn list_devices(adb: &Path) -> Result<Vec<AdbDevice>> {
             product,
         });
     }
+    let ready: HashSet<&str> = devices
+        .iter()
+        .filter(|d| d.usb && matches!(d.state, DeviceState::Device))
+        .map(|d| d.serial.as_str())
+        .collect();
+    {
+        let mut cache = adb_cache().lock();
+        cache.sdk.retain(|s, _| ready.contains(s.as_str()));
+        cache.pushed_server.retain(|s| ready.contains(s.as_str()));
+    }
     Ok(devices)
 }
 
 pub fn sdk_int(adb: &Path, serial: &str) -> Result<u32> {
+    if let Some(&cached) = adb_cache().lock().sdk.get(serial) {
+        return Ok(cached);
+    }
     let out = run_adb(
         adb,
         Some(serial),
         &["shell", "getprop", "ro.build.version.sdk"],
     )?;
-    out.trim()
+    let sdk: u32 = out
+        .trim()
         .parse()
-        .map_err(|_| anyhow!("无法读取 Android API 版本"))
+        .map_err(|_| anyhow!("无法读取 Android API 版本"))?;
+    adb_cache().lock().sdk.insert(serial.to_string(), sdk);
+    Ok(sdk)
+}
+
+pub fn invalidate_server_push(serial: &str) {
+    adb_cache().lock().pushed_server.remove(serial);
 }
 
 pub fn get_setting(adb: &Path, serial: &str, namespace: &str, key: &str) -> Result<String> {
@@ -195,6 +245,9 @@ pub fn put_setting(
 }
 
 pub fn push_server(adb: &Path, serial: &str, local: &Path) -> Result<()> {
+    if adb_cache().lock().pushed_server.contains(serial) {
+        return Ok(());
+    }
     run_adb(
         adb,
         Some(serial),
@@ -204,5 +257,6 @@ pub fn push_server(adb: &Path, serial: &str, local: &Path) -> Result<()> {
             "/data/local/tmp/scrcpy-server.jar",
         ],
     )?;
+    adb_cache().lock().pushed_server.insert(serial.to_string());
     Ok(())
 }

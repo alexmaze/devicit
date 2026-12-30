@@ -1,6 +1,9 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::sync::Mutex;
+use std::io::{BufWriter, Write};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::thread;
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
@@ -8,7 +11,13 @@ use chrono::Local;
 
 use crate::paths::{ensure_dir, logs_dir};
 
-static LOG_FILE: Mutex<Option<fs::File>> = Mutex::new(None);
+static LOG_TX: OnceLock<SyncSender<LogMsg>> = OnceLock::new();
+static STDERR_TTY: AtomicBool = AtomicBool::new(false);
+
+enum LogMsg {
+    Line(String),
+    Flush,
+}
 
 pub fn init() -> Result<()> {
     let dir = logs_dir();
@@ -16,7 +25,58 @@ pub fn init() -> Result<()> {
     prune_old_logs(&dir)?;
     let path = dir.join(format!("devicit-{}.log", Local::now().format("%Y%m%d")));
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
-    *LOG_FILE.lock().unwrap() = Some(file);
+    let is_tty = unsafe { libc::isatty(libc::STDERR_FILENO) != 0 };
+    STDERR_TTY.store(is_tty, Ordering::Relaxed);
+
+    let (tx, rx) = mpsc::sync_channel::<LogMsg>(512);
+    let _ = LOG_TX.set(tx);
+
+    thread::Builder::new()
+        .name("devicit-log".into())
+        .spawn(move || {
+            let mut writer = BufWriter::with_capacity(32 * 1024, file);
+            let mut dirty = false;
+            loop {
+                let wait = if dirty {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_secs(60)
+                };
+                match rx.recv_timeout(wait) {
+                    Ok(LogMsg::Line(line)) => {
+                        let _ = writer.write_all(line.as_bytes());
+                        dirty = true;
+                        while let Ok(msg) = rx.try_recv() {
+                            match msg {
+                                LogMsg::Line(more) => {
+                                    let _ = writer.write_all(more.as_bytes());
+                                }
+                                LogMsg::Flush => {
+                                    let _ = writer.flush();
+                                    dirty = false;
+                                }
+                            }
+                        }
+                    }
+                    Ok(LogMsg::Flush) => {
+                        let _ = writer.flush();
+                        dirty = false;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if dirty {
+                            let _ = writer.flush();
+                            dirty = false;
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        let _ = writer.flush();
+                        break;
+                    }
+                }
+            }
+        })
+        .ok();
+
     log::set_logger(&FileLogger).ok();
     log::set_max_level(log::LevelFilter::Info);
     log::info!("devicit started");
@@ -60,19 +120,17 @@ impl log::Log for FileLogger {
             record.level(),
             record.args()
         );
-        if let Ok(mut guard) = LOG_FILE.lock() {
-            if let Some(file) = guard.as_mut() {
-                let _ = file.write_all(line.as_bytes());
-            }
+        if STDERR_TTY.load(Ordering::Relaxed) {
+            eprint!("{line}");
         }
-        eprint!("{line}");
+        if let Some(tx) = LOG_TX.get() {
+            let _ = tx.try_send(LogMsg::Line(line));
+        }
     }
 
     fn flush(&self) {
-        if let Ok(mut guard) = LOG_FILE.lock() {
-            if let Some(file) = guard.as_mut() {
-                let _ = file.flush();
-            }
+        if let Some(tx) = LOG_TX.get() {
+            let _ = tx.try_send(LogMsg::Flush);
         }
     }
 }

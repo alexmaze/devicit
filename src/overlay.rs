@@ -1,27 +1,33 @@
-use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail};
-use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType, Type};
+use anyhow::{Result, bail};
 use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
-    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane,
-    CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth,
-    CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
-    kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
+    CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
+    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
 };
 use parking_lot::Mutex;
 
-use crate::decoder::PixelBuffer;
+use crate::decoder::{FullRangeBufferPool, PixelBuffer};
 
 pub const CLICK_PULSE: Duration = Duration::from_millis(260);
 
-const NORMAL_RGB: [f32; 3] = [0.96, 0.97, 0.98];
-const HIGHLIGHT_RGB: [f32; 3] = [1.0, 0.35, 0.28];
-const OUTLINE_RGB: [f32; 3] = [0.06, 0.07, 0.09];
+const NORMAL_YUV: [f32; 3] = rgb_to_yuv_const([0.96, 0.97, 0.98]);
+const HIGHLIGHT_YUV: [f32; 3] = rgb_to_yuv_const([1.0, 0.35, 0.28]);
+const OUTLINE_YUV: [f32; 3] = rgb_to_yuv_const([0.06, 0.07, 0.09]);
+
+const fn rgb_to_yuv_const(rgb: [f32; 3]) -> [f32; 3] {
+    let r = rgb[0] * 255.0;
+    let g = rgb[1] * 255.0;
+    let b = rgb[2] * 255.0;
+    let y = 0.299 * r + 0.587 * g + 0.114 * b;
+    let u = -0.168736 * r - 0.331264 * g + 0.5 * b + 128.0;
+    let v = 0.5 * r - 0.418688 * g - 0.081312 * b + 128.0;
+    [y, u, v]
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct CrosshairGeom {
@@ -223,26 +229,30 @@ impl SharedPointerState {
 }
 
 pub fn composite_crosshair_nv12(
-    src: &CVPixelBuffer,
+    pool: &mut FullRangeBufferPool,
+    src: &PixelBuffer,
     snapshot: Option<CrosshairSnapshot>,
 ) -> Result<PixelBuffer> {
-    let format = CVPixelBufferGetPixelFormatType(src);
+    let Some(snapshot) = snapshot else {
+        // Zero-copy fast path: no crosshair to draw, encode the original CVPixelBuffer directly.
+        return Ok(src.clone());
+    };
+    let src_buf = &src.0;
+    let format = CVPixelBufferGetPixelFormatType(src_buf);
     if format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
         bail!("仅支持 NV12 Full-Range 像素合成");
     }
-    if CVPixelBufferGetPlaneCount(src) < 2 {
+    if CVPixelBufferGetPlaneCount(src_buf) < 2 {
         bail!("像素缓冲不是双平面 NV12");
     }
-    let width = CVPixelBufferGetWidth(src);
-    let height = CVPixelBufferGetHeight(src);
+    let width = CVPixelBufferGetWidth(src_buf);
+    let height = CVPixelBufferGetHeight(src_buf);
     if width == 0 || height == 0 {
         bail!("像素缓冲尺寸无效");
     }
-    let dest = create_full_range_buffer(width, height)?;
-    copy_nv12(src, &dest)?;
-    if let Some(snapshot) = snapshot {
-        draw_crosshair(&dest, snapshot)?;
-    }
+    let dest = pool.acquire(width, height)?;
+    copy_nv12(src_buf, &dest)?;
+    draw_crosshair(&dest, snapshot)?;
     Ok(PixelBuffer(dest))
 }
 
@@ -312,9 +322,9 @@ fn draw_crosshair_locked(buffer: &CVPixelBuffer, snapshot: CrosshairSnapshot) ->
     let cx = snapshot.norm_x * (width.saturating_sub(1) as f32);
     let cy = snapshot.norm_y * (height.saturating_sub(1) as f32);
     let color = if snapshot.highlighted {
-        HIGHLIGHT_RGB
+        HIGHLIGHT_YUV
     } else {
-        NORMAL_RGB
+        NORMAL_YUV
     };
     let stroke = if snapshot.highlighted {
         geom.stroke * 1.28
@@ -332,11 +342,11 @@ fn draw_crosshair_locked(buffer: &CVPixelBuffer, snapshot: CrosshairSnapshot) ->
             for x in min_x.max(0)..=max_x.min(width - 1) {
                 let px = x as f32 + 0.5;
                 let py = y as f32 + 0.5;
-                if let Some((rgb, alpha)) =
+                if let Some((yuv, alpha)) =
                     sample_crosshair(px, py, cx, cy, geom, stroke, color, snapshot.pulse)
                 {
                     blend_nv12(
-                        y_ptr, uv_ptr, y_stride, uv_stride, width, height, x, y, rgb, alpha,
+                        y_ptr, uv_ptr, y_stride, uv_stride, width, height, x, y, yuv, alpha,
                     );
                 }
             }
@@ -361,24 +371,24 @@ fn sample_crosshair(
     let outline = stroke + geom.outline;
 
     let mut best: Option<([f32; 3], f32)> = None;
-    let mut consider = |rgb: [f32; 3], alpha: f32| {
+    let mut consider = |yuv: [f32; 3], alpha: f32| {
         if alpha <= 0.01 {
             return;
         }
         match best {
             Some((_, a)) if a >= alpha => {}
-            _ => best = Some((rgb, alpha.min(1.0))),
+            _ => best = Some((yuv, alpha.min(1.0))),
         }
     };
 
     // Dark outline under the compact crosshair so it stays visible on white/black UI.
-    consider(OUTLINE_RGB, coverage_ring(dist, geom.ring_r, outline));
+    consider(OUTLINE_YUV, coverage_ring(dist, geom.ring_r, outline));
     consider(
-        OUTLINE_RGB,
+        OUTLINE_YUV,
         coverage_disk(dist, geom.center_r + geom.outline * 0.7),
     );
     consider(
-        OUTLINE_RGB,
+        OUTLINE_YUV,
         coverage_arms(dx, dy, geom.gap, geom.arm_len, outline),
     );
 
@@ -389,7 +399,7 @@ fn sample_crosshair(
     if let Some(pulse) = pulse {
         let radius = geom.pulse_radius(pulse);
         let fade = (1.0 - pulse.clamp(0.0, 1.0)).powf(1.15);
-        consider(OUTLINE_RGB, coverage_ring(dist, radius, outline) * fade);
+        consider(OUTLINE_YUV, coverage_ring(dist, radius, outline) * fade);
         consider(color, coverage_ring(dist, radius, stroke) * fade * 0.95);
     }
 
@@ -443,13 +453,13 @@ unsafe fn blend_nv12(
     height: i32,
     x: i32,
     y: i32,
-    rgb: [f32; 3],
+    yuv: [f32; 3],
     alpha: f32,
 ) {
     if x < 0 || y < 0 || x >= width || y >= height || alpha <= 0.0 {
         return;
     }
-    let (sy, su, sv) = rgb_to_yuv(rgb);
+    let [sy, su, sv] = yuv;
     let y_idx = y as usize * y_stride + x as usize;
     let dst_y = unsafe { *y_ptr.add(y_idx) } as f32;
     unsafe {
@@ -458,25 +468,16 @@ unsafe fn blend_nv12(
 
     let uv_x = (x as usize) & !1;
     let uv_y = (y as usize) / 2;
-    let uv_idx = uv_y * uv_stride + uv_x;
-    let dst_u = unsafe { *uv_ptr.add(uv_idx) } as f32;
-    let dst_v = unsafe { *uv_ptr.add(uv_idx + 1) } as f32;
-    // UV is subsampled; blend a bit softer so the chroma plane doesn't sparkle.
-    let chroma_a = (alpha * 0.85).min(1.0);
-    unsafe {
-        *uv_ptr.add(uv_idx) = lerp_u8(dst_u, su, chroma_a);
-        *uv_ptr.add(uv_idx + 1) = lerp_u8(dst_v, sv, chroma_a);
+    if (x & 1) == 0 && (y & 1) == 0 {
+        let uv_idx = uv_y * uv_stride + uv_x;
+        let dst_u = unsafe { *uv_ptr.add(uv_idx) } as f32;
+        let dst_v = unsafe { *uv_ptr.add(uv_idx + 1) } as f32;
+        let chroma_a = (alpha * 0.85).min(1.0);
+        unsafe {
+            *uv_ptr.add(uv_idx) = lerp_u8(dst_u, su, chroma_a);
+            *uv_ptr.add(uv_idx + 1) = lerp_u8(dst_v, sv, chroma_a);
+        }
     }
-}
-
-fn rgb_to_yuv(rgb: [f32; 3]) -> (f32, f32, f32) {
-    let r = rgb[0] * 255.0;
-    let g = rgb[1] * 255.0;
-    let b = rgb[2] * 255.0;
-    let y = 0.299 * r + 0.587 * g + 0.114 * b;
-    let u = -0.168736 * r - 0.331264 * g + 0.5 * b + 128.0;
-    let v = 0.5 * r - 0.418688 * g - 0.081312 * b + 128.0;
-    (y, u, v)
 }
 
 fn lerp_u8(src: f32, dst: f32, alpha: f32) -> u8 {
@@ -507,44 +508,4 @@ fn unlock(buffer: &CVPixelBuffer, read_only: bool) {
     unsafe {
         CVPixelBufferUnlockBaseAddress(buffer, flags);
     }
-}
-
-fn create_full_range_buffer(width: usize, height: usize) -> Result<CFRetained<CVPixelBuffer>> {
-    let format = CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i32);
-    let metal = CFNumber::new_i32(1);
-    let iosurface = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
-    let keys = unsafe {
-        [
-            kCVPixelBufferPixelFormatTypeKey,
-            kCVPixelBufferIOSurfacePropertiesKey,
-            kCVPixelBufferMetalCompatibilityKey,
-        ]
-    };
-    let format_ty: &CFType = &format;
-    let iosurface_ty: &CFType = &iosurface;
-    let metal_ty: &CFType = &metal;
-    let values = [format_ty, iosurface_ty, metal_ty];
-    let attrs = CFDictionary::from_slices(&keys, &values);
-    let mut ptr: *mut CVPixelBuffer = std::ptr::null_mut();
-    let attrs_opaque =
-        unsafe { &*(&*attrs as *const CFDictionary<CFString, CFType>).cast::<CFDictionary>() };
-    let status = unsafe {
-        CVPixelBufferCreate(
-            None,
-            width,
-            height,
-            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-            Some(attrs_opaque),
-            NonNull::new(&mut ptr).unwrap(),
-        )
-    };
-    if status != 0 || ptr.is_null() {
-        bail!("无法创建合成像素缓冲: {status}");
-    }
-    cf_from_create(ptr)
-}
-
-fn cf_from_create<T: Type>(ptr: *mut T) -> Result<CFRetained<T>> {
-    let ptr = NonNull::new(ptr).ok_or_else(|| anyhow!("CoreFoundation 返回空指针"))?;
-    Ok(unsafe { CFRetained::from_raw(ptr) })
 }

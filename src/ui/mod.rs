@@ -1,34 +1,38 @@
+mod surface;
+
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, Context, DevicePixels, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, PathBuilder, Pixels,
-    Point, Render, ScrollEvent, SharedString, Styled, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowControlArea, WindowOptions, actions, canvas, div, point, prelude::*, px,
-    rgb, rgba, size, svg,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render,
+    ScrollEvent, SharedString, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowControlArea, WindowOptions, actions, div, point, prelude::*, px, rgba, size, svg,
 };
 use objc2_app_kit::NSCursor;
-use parking_lot::Mutex;
 
 use crate::control::{self, ACTION_DOWN, ACTION_MOVE, ACTION_UP, KEYCODE_HOME};
-use crate::decoder::PixelBuffer;
 use crate::device::{DeviceState, MirrorDevice, Platform};
 use crate::icons;
 use crate::input::InputEvent;
 use crate::keymap;
-use crate::overlay::{CrosshairSnapshot, SharedPointerState, geom_for_short_side};
+use crate::overlay::SharedPointerState;
 use crate::prefs::{CURRENT_LAYOUT_VERSION, Prefs, QualityPreset};
-use crate::session::{self, CommandMsg, SessionHandle, UiEvent};
+use crate::session::{self, CommandMsg, FrameMailbox, SessionHandle, UiEvent};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::{
     self, FOOTER_HEIGHT, IME_DRAWER_HEIGHT, QUALITY_BAR_HEIGHT, RAIL_WIDTH, TITLEBAR_HEIGHT,
     TRAFFIC_LIGHTS_WIDTH, Tooltip,
 };
+
+use self::surface::VideoSurfaceView;
 
 actions!(
     devicit,
@@ -83,36 +87,56 @@ pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
 
     let handle = session::spawn(prefs.clone());
     let bounds = initial_bounds(cx, &prefs);
-    let activate_rx = Arc::new(Mutex::new(activate_rx));
+    let activate_flag = Arc::new(AtomicBool::new(false));
+    {
+        let activate_flag = activate_flag.clone();
+        let wake_tx = handle.wake_sender();
+        std::thread::Builder::new()
+            .name("devicit-activate".into())
+            .spawn(move || {
+                while activate_rx.recv().is_ok() {
+                    activate_flag.store(true, Ordering::Relaxed);
+                    let _ = wake_tx.try_send(());
+                }
+            })
+            .ok();
+    }
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(320.), px(480.))),
             titlebar: Some(TitlebarOptions {
-                title: Some("devicit".into()),
+                title: Some("Devicit".into()),
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(12.), px(12.))),
             }),
             ..Default::default()
         },
         move |window, cx| {
-            let view = cx.new(|cx| DevicitApp::new(handle, prefs, window, cx));
+            window.set_window_title("Devicit");
+            let fast_tick = Arc::new(AtomicBool::new(false));
+            let view = cx.new(|cx| DevicitApp::new(handle, prefs, fast_tick.clone(), window, cx));
             window.focus(&view.read(cx).focus_handle.clone(), cx);
             let view_clone = view.clone();
-            let activate_rx = activate_rx.clone();
+            let activate_flag = activate_flag.clone();
             let wake_rx = view.read(cx).session.wake_rx.clone();
             let window_handle = window.window_handle();
             cx.spawn(async move |cx| {
                 loop {
                     let wake_rx = wake_rx.clone();
+                    let timeout = if fast_tick.load(Ordering::Relaxed) {
+                        Duration::from_millis(16)
+                    } else {
+                        Duration::from_millis(250)
+                    };
                     cx.background_executor()
                         .spawn(async move {
                             let rx = wake_rx.lock();
-                            let _ = rx.recv_timeout(Duration::from_millis(16));
+                            let _ = rx.recv_timeout(timeout);
                             while rx.try_recv().is_ok() {}
                         })
                         .await;
-                    let activated = activate_rx.lock().try_recv().is_ok();
+                    let activated = activate_flag.swap(false, Ordering::Relaxed);
                     // File dialogs run a modal loop that still drains the main queue.
                     // `AsyncApp::update` panics if the App is already borrowed, so skip
                     // this tick and retry on the next wake instead.
@@ -157,12 +181,13 @@ struct ToastMsg {
 }
 
 struct DevicePane {
-    serial: String,
     platform: Platform,
     device_name: String,
     input: Entity<TextInput>,
+    surface_view: Entity<VideoSurfaceView>,
+    mailbox: FrameMailbox,
+    last_frame_seq: u64,
     video_focus: FocusHandle,
-    frame: Option<PixelBuffer>,
     frame_w: u32,
     frame_h: u32,
     fps: f32,
@@ -178,35 +203,42 @@ struct DevicePane {
     ime_open: bool,
     did_initial_fit: bool,
     dragging: bool,
-    video_bounds: Bounds<Pixels>,
-    pane_width: f32,
+    video_bounds: Rc<Cell<Bounds<Pixels>>>,
     status: String,
     display_on: bool,
 }
 
 impl DevicePane {
+    #[allow(clippy::too_many_arguments)]
     fn new(
-        serial: String,
         name: String,
         platform: Platform,
         pointer: SharedPointerState,
+        mailbox: FrameMailbox,
         quality: QualityPreset,
         input: Entity<TextInput>,
         video_focus: FocusHandle,
         crosshair_enabled: bool,
         stay_awake: bool,
         display_on: bool,
+        cx: &mut Context<DevicitApp>,
     ) -> Self {
         if crosshair_enabled {
             pointer.set_enabled(true);
         }
+        let video_bounds = Rc::new(Cell::new(Bounds::default()));
+        let surface_pointer = pointer.clone();
+        let surface_bounds = video_bounds.clone();
+        let surface_view =
+            cx.new(|_| VideoSurfaceView::new(surface_pointer, crosshair_enabled, surface_bounds));
         Self {
-            serial,
             platform,
             device_name: name,
             input,
+            surface_view,
+            mailbox,
+            last_frame_seq: 0,
             video_focus,
-            frame: None,
             frame_w: 0,
             frame_h: 0,
             fps: 0.0,
@@ -222,18 +254,22 @@ impl DevicePane {
             ime_open: false,
             did_initial_fit: false,
             dragging: false,
-            video_bounds: Bounds::default(),
-            pane_width: 0.0,
+            video_bounds,
             status: "已连接".into(),
             display_on,
         }
+    }
+
+    fn pane_width(&self) -> f32 {
+        let w = f32::from(self.video_bounds.get().size.width);
+        if w > 1.0 { w + RAIL_WIDTH } else { 0.0 }
     }
 
     fn rendered_video_bounds(&self) -> Option<Bounds<Pixels>> {
         if self.frame_w == 0 || self.frame_h == 0 {
             return None;
         }
-        let b = self.video_bounds;
+        let b = self.video_bounds.get();
         if b.size.width <= px(0.) || b.size.height <= px(0.) {
             return None;
         }
@@ -279,12 +315,15 @@ struct PendingLayout {
     serials: Vec<String>,
     target_w: f32,
     target_h: f32,
+    started: Instant,
 }
 
 struct DevicitApp {
     session: SessionHandle,
     focus_handle: FocusHandle,
     prefs: Prefs,
+    fast_tick: Arc<AtomicBool>,
+    pending_geom_save: Option<Instant>,
     devices: Vec<MirrorDevice>,
     panes: HashMap<String, DevicePane>,
     visible_serials: Vec<String>,
@@ -303,7 +342,7 @@ struct DevicitApp {
     pending_focus_ime: Option<String>,
     pending_focus_video: Option<String>,
     pending_fit: bool,
-    vol_hold: Option<(String, i32, Instant)>,
+    vol_hold: Option<(String, i32, Instant, Instant)>,
     cursor_hidden: bool,
     _quit: Subscription,
     _bounds: Subscription,
@@ -312,9 +351,18 @@ struct DevicitApp {
 }
 
 impl DevicitApp {
-    fn new(session: SessionHandle, prefs: Prefs, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        session: SessionHandle,
+        prefs: Prefs,
+        fast_tick: Arc<AtomicBool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let quit = cx.on_app_quit(|this, _| {
             this.set_system_cursor_hidden(false);
+            if this.pending_geom_save.take().is_some() {
+                let _ = this.prefs.save_window_geom();
+            }
             this.send(CommandMsg::Shutdown);
             async {}
         });
@@ -327,7 +375,9 @@ impl DevicitApp {
                 width: f32::from(b.size.width),
                 height: f32::from(b.size.height),
             });
-            let _ = this.prefs.save_window_geom();
+            // Debounce disk writes instead of blocking UI main thread on every drag/resize pixel.
+            this.pending_geom_save = Some(Instant::now());
+            this.fast_tick.store(true, Ordering::Relaxed);
         });
         let activation = cx.observe_window_activation(window, |this, window, _| {
             if window.is_window_active() {
@@ -340,6 +390,8 @@ impl DevicitApp {
             session,
             focus_handle: cx.focus_handle(),
             prefs,
+            fast_tick,
+            pending_geom_save: None,
             devices: Vec::new(),
             panes: HashMap::new(),
             visible_serials: Vec::new(),
@@ -456,16 +508,17 @@ impl DevicitApp {
         self.prefs.stay_awake = disk.stay_awake;
         self.prefs.quality = disk.quality;
         let pane = DevicePane::new(
-            serial.clone(),
             name,
             platform,
             self.session.pointer(&serial),
+            self.session.mailbox(&serial),
             self.prefs.quality_for(&serial),
             input,
             cx.focus_handle(),
             self.prefs.crosshair_for(&serial),
             self.prefs.stay_awake_for(&serial),
             self.prefs.display_on_for(&serial),
+            cx,
         );
         self.panes.insert(serial.clone(), pane);
         self._input_subs.insert(serial.clone(), sub);
@@ -497,7 +550,7 @@ impl DevicitApp {
         if self.dragging_serial.as_deref() == Some(serial) {
             self.dragging_serial = None;
         }
-        if self.vol_hold.as_ref().map(|(s, _, _)| s.as_str()) == Some(serial) {
+        if self.vol_hold.as_ref().map(|(s, _, _, _)| s.as_str()) == Some(serial) {
             self.vol_hold = None;
         }
         if self.visible_serials.is_empty() {
@@ -530,7 +583,7 @@ impl DevicitApp {
             let width = self
                 .panes
                 .get(&remain)
-                .map(|p| p.pane_width)
+                .map(|p| p.pane_width())
                 .filter(|w| *w > 1.0)
                 .unwrap_or(fallback);
             self.locked_pane_widths.insert(remain, width);
@@ -560,7 +613,7 @@ impl DevicitApp {
             if self.dragging_serial.as_deref() == Some(serial.as_str()) {
                 self.dragging_serial = None;
             }
-            if self.vol_hold.as_ref().map(|(s, _, _)| s.as_str()) == Some(serial.as_str()) {
+            if self.vol_hold.as_ref().map(|(s, _, _, _)| s.as_str()) == Some(serial.as_str()) {
                 self.vol_hold = None;
             }
             self.set_system_cursor_hidden(false);
@@ -611,7 +664,7 @@ impl DevicitApp {
                 UiEvent::Disconnected { serial, reason } => {
                     if reason == "正在切换清晰度" {
                         if let Some(pane) = self.panes.get_mut(&serial) {
-                            pane.frame = None;
+                            pane.surface_view.update(cx, |v, cx| v.clear_frame(cx));
                             pane.status = reason;
                         }
                     } else if self.closing_last.as_deref() == Some(serial.as_str()) {
@@ -620,32 +673,6 @@ impl DevicitApp {
                         }
                     } else {
                         self.drop_pane(&serial, reason);
-                    }
-                }
-                UiEvent::Frame {
-                    serial,
-                    buffer,
-                    width,
-                    height,
-                } => {
-                    if let Some(pane) = self.panes.get_mut(&serial) {
-                        let prev_w = pane.frame_w;
-                        let prev_h = pane.frame_h;
-                        pane.frame = Some(buffer);
-                        pane.frame_w = width;
-                        pane.frame_h = height;
-                        if width > 0 && height > 0 {
-                            let orientation_changed = prev_w > 0
-                                && prev_h > 0
-                                && ((width > height) != (prev_w > prev_h));
-                            if !pane.did_initial_fit || orientation_changed {
-                                pane.did_initial_fit = true;
-                                if self.layout_serials.iter().any(|s| s == &serial) {
-                                    self.pending_fit = true;
-                                }
-                            }
-                            self.maybe_request_ready_layout();
-                        }
                     }
                 }
                 UiEvent::Fps { serial, fps } => {
@@ -696,6 +723,58 @@ impl DevicitApp {
             }
         }
 
+        // Pull latest decoded frames directly from each pane's mailbox.
+        // Steady-state frames only re-render that pane's lightweight `VideoSurfaceView`
+        // without triggering a full `DevicitApp` chrome rebuild.
+        let mut need_ready_layout = false;
+        let mut need_fit = false;
+        for (serial, pane) in &mut self.panes {
+            if let Some(frame) = pane.mailbox.take_if_newer(&mut pane.last_frame_seq) {
+                let width = frame.width;
+                let height = frame.height;
+                let prev_w = pane.frame_w;
+                let prev_h = pane.frame_h;
+                pane.surface_view.update(cx, |v, cx| v.set_frame(frame, cx));
+                if width != prev_w || height != prev_h {
+                    pane.frame_w = width;
+                    pane.frame_h = height;
+                    dirty = true;
+                    if width > 0 && height > 0 {
+                        let orientation_changed = prev_w > 0
+                            && prev_h > 0
+                            && ((width > height) != (prev_w > prev_h));
+                        if !pane.did_initial_fit || orientation_changed {
+                            pane.did_initial_fit = true;
+                            if self.layout_serials.iter().any(|s| s == serial) {
+                                need_fit = true;
+                            }
+                        }
+                        need_ready_layout = true;
+                    }
+                }
+            }
+        }
+        if need_fit {
+            self.pending_fit = true;
+            dirty = true;
+        }
+        if need_ready_layout {
+            self.maybe_request_ready_layout();
+            dirty = true;
+        }
+
+        if let Some(changed_at) = self.pending_geom_save {
+            if changed_at.elapsed() >= Duration::from_millis(400) {
+                self.pending_geom_save = None;
+                let prefs_snapshot = self.prefs.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = prefs_snapshot.save_window_geom();
+                    })
+                    .detach();
+            }
+        }
+
         if let Some(toast) = &self.toast {
             let ttl = if toast.is_error {
                 Duration::from_secs(5)
@@ -708,33 +787,43 @@ impl DevicitApp {
             }
         }
 
-        if let Some((serial, code, started)) = self.vol_hold.clone() {
+        if let Some((serial, code, started, last_repeat)) = self.vol_hold.clone() {
             if started.elapsed() > Duration::from_millis(400)
-                && started.elapsed().as_millis() % 120 < 20
+                && last_repeat.elapsed() >= Duration::from_millis(120)
             {
                 self.session.send_key_click(&serial, code);
+                self.vol_hold = Some((serial, code, started, Instant::now()));
             }
         }
-        if self.panes.values().any(|pane| {
-            pane.crosshair_enabled && pane.pointer.is_animating(Instant::now())
-        }) {
-            dirty = true;
+
+        let now = Instant::now();
+        let mut any_animating = false;
+        for pane in self.panes.values() {
+            if pane.crosshair_enabled && pane.pointer.is_animating(now) {
+                any_animating = true;
+                pane.surface_view.update(cx, |_, cx| cx.notify());
+            }
         }
+
         if self.layout_request.is_some() || self.pending_layout.is_some() {
             dirty = true;
         }
+
+        let want_fast = any_animating
+            || self.vol_hold.is_some()
+            || self.layout_request.is_some()
+            || self.pending_layout.is_some()
+            || self.toast.is_some()
+            || self.pending_geom_save.is_some();
+        self.fast_tick.store(want_fast, Ordering::Relaxed);
+
         if dirty {
             cx.notify();
         }
     }
 
     fn send(&self, cmd: CommandMsg) {
-        match cmd {
-            CommandMsg::Input { serial, event } => self.session.send_input(&serial, event),
-            other => {
-                let _ = self.session.cmd_tx.send(other);
-            }
-        }
+        self.session.send_cmd(cmd);
     }
 
     fn send_to(&self, serial: &str, event: InputEvent) {
@@ -853,7 +942,7 @@ impl DevicitApp {
             let width = self
                 .panes
                 .get(serial)
-                .map(|p| p.pane_width)
+                .map(|p| p.pane_width())
                 .filter(|w| *w > 1.0)
                 .unwrap_or(fallback);
             self.locked_pane_widths.insert(serial.clone(), width);
@@ -890,7 +979,9 @@ impl DevicitApp {
     fn sync_layout_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.last_viewport_w = f32::from(window.viewport_size().width);
         if let Some(pending) = &self.pending_layout {
-            if Self::viewport_matches(window, pending.target_w, pending.target_h) {
+            if Self::viewport_matches(window, pending.target_w, pending.target_h)
+                || pending.started.elapsed() >= Duration::from_millis(350)
+            {
                 self.commit_pending_layout();
             } else {
                 window.resize(size(px(pending.target_w), px(pending.target_h)));
@@ -918,6 +1009,7 @@ impl DevicitApp {
             serials: target,
             target_w,
             target_h,
+            started: Instant::now(),
         });
         self.layout_request = None;
 
@@ -929,7 +1021,7 @@ impl DevicitApp {
     fn pane_at_video(&self, pos: Point<Pixels>) -> Option<String> {
         for serial in &self.layout_serials {
             if let Some(pane) = self.panes.get(serial) {
-                if pane.video_bounds.contains(&pos) {
+                if pane.video_bounds.get().contains(&pos) {
                     return Some(serial.clone());
                 }
             }
@@ -937,17 +1029,21 @@ impl DevicitApp {
         None
     }
 
-    fn sync_pointer_hover(&mut self, pos: Point<Pixels>) {
+    fn sync_pointer_hover(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let hover_serial = self.pane_at_video(pos);
         for serial in self.layout_serials.clone() {
             if let Some(pane) = self.panes.get_mut(&serial) {
                 if !pane.crosshair_enabled {
                     continue;
                 }
+                let prev = pane.pointer.version();
                 if hover_serial.as_deref() == Some(serial.as_str()) {
                     pane.pointer.set_hover(pane.hover_norm(pos));
                 } else if !pane.dragging {
                     pane.pointer.set_hover(None);
+                }
+                if pane.pointer.version() != prev {
+                    pane.surface_view.update(cx, |_, cx| cx.notify());
                 }
             }
         }
@@ -1006,7 +1102,7 @@ impl DevicitApp {
         }
     }
 
-    fn release_active_inputs(&mut self, pos: Option<Point<Pixels>>) {
+    fn release_active_inputs(&mut self, pos: Option<Point<Pixels>>, cx: &mut Context<Self>) {
         self.vol_hold = None;
         if let Some(serial) = self.dragging_serial.clone() {
             if let Some(pane) = self.panes.get_mut(&serial) {
@@ -1021,10 +1117,12 @@ impl DevicitApp {
             for pane in self.panes.values() {
                 if pane.crosshair_enabled {
                     pane.pointer.release();
+                    pane.surface_view.update(cx, |_, cx| cx.notify());
                 }
             }
+            self.fast_tick.store(true, Ordering::Relaxed);
             if let Some(pos) = pos {
-                self.sync_pointer_hover(pos);
+                self.sync_pointer_hover(pos, cx);
             } else {
                 self.sync_system_cursor();
             }
@@ -1033,23 +1131,31 @@ impl DevicitApp {
         }
     }
 
-    fn toggle_crosshair(&mut self, serial: &str, window: &Window) {
+    fn toggle_crosshair(&mut self, serial: &str, window: &Window, cx: &mut Context<Self>) {
         let Some(pane) = self.panes.get_mut(serial) else {
             return;
         };
         let next = !pane.crosshair_enabled;
         pane.crosshair_enabled = next;
         pane.pointer.set_enabled(next);
+        pane.surface_view
+            .update(cx, |v, cx| v.set_crosshair_enabled(next, cx));
         let recording = pane.recording;
         let record_with_overlay = pane.record_with_overlay;
         if next {
-            self.sync_pointer_hover(window.mouse_position());
+            self.sync_pointer_hover(window.mouse_position(), cx);
         } else {
             pane.pointer.set_hover(None);
             self.sync_system_cursor();
         }
         self.prefs.set_device_crosshair(serial, next);
-        let _ = self.prefs.save_device_crosshair(serial);
+        let prefs_snapshot = self.prefs.clone();
+        let serial_owned = serial.to_string();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = prefs_snapshot.save_device_crosshair(&serial_owned);
+            })
+            .detach();
         if next && recording && !record_with_overlay {
             self.show_toast("录屏中开启标识仅预览显示，下次录屏会录入准星", false);
         }
@@ -1272,7 +1378,6 @@ impl Render for DevicitApp {
             }
         }
 
-        window.set_window_title("Devicit");
         if window.is_window_active() {
             self.sync_system_cursor();
         } else {
@@ -1292,20 +1397,19 @@ impl Render for DevicitApp {
                     this.send_touch(&serial, ACTION_MOVE, ev.position, 1.0, true);
                 }
                 if this.any_crosshair() {
-                    this.sync_pointer_hover(ev.position);
-                    cx.notify();
+                    this.sync_pointer_hover(ev.position, cx);
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseUpEvent, _, _| {
-                    this.release_active_inputs(Some(ev.position));
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    this.release_active_inputs(Some(ev.position), cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseUpEvent, _, _| {
-                    this.release_active_inputs(Some(ev.position));
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    this.release_active_inputs(Some(ev.position), cx);
                 }),
             )
             .on_action(cx.listener(|this, _: &About, _, cx| {
@@ -1337,7 +1441,7 @@ impl Render for DevicitApp {
             }))
             .on_action(cx.listener(|this, _: &ToggleCrosshair, window, cx| {
                 if let Some(serial) = this.focused_serial_or_first() {
-                    this.toggle_crosshair(&serial, window);
+                    this.toggle_crosshair(&serial, window, cx);
                     cx.notify();
                 }
             }))
@@ -1787,11 +1891,10 @@ impl DevicitApp {
     ) -> impl IntoElement {
         let serial_owned = serial.to_string();
         let pane = self.panes.get(serial);
-        let frame = pane.and_then(|p| p.frame.clone());
+        let surface_view = pane.map(|p| p.surface_view.clone());
         let video_focus = pane
             .map(|p| p.video_focus.clone())
             .unwrap_or_else(|| self.focus_handle.clone());
-        let crosshair_enabled = pane.map(|p| p.crosshair_enabled).unwrap_or(false);
         let input_focused = pane
             .map(|p| p.input.read(cx).focus_handle.is_focused(window))
             .unwrap_or(false);
@@ -1801,7 +1904,6 @@ impl DevicitApp {
         let serial_right = serial_owned.clone();
         let serial_mid = serial_owned.clone();
         let serial_scroll = serial_owned.clone();
-        let serial_bounds = serial_owned.clone();
 
         div()
             .id(SharedString::from(format!("video-{serial}")))
@@ -1824,16 +1926,17 @@ impl DevicitApp {
                     if let Some(pane) = this.panes.get(&serial_down) {
                         window.focus(&pane.video_focus, cx);
                     }
-                    this.sync_pointer_hover(ev.position);
+                    this.sync_pointer_hover(ev.position, cx);
                     if this.send_touch(&serial_down, ACTION_DOWN, ev.position, 1.0, false) {
                         if let Some(pane) = this.panes.get_mut(&serial_down) {
                             pane.dragging = true;
                             if pane.crosshair_enabled {
                                 pane.pointer.press();
+                                pane.surface_view.update(cx, |_, cx| cx.notify());
+                                this.fast_tick.store(true, Ordering::Relaxed);
                             }
                         }
                         this.dragging_serial = Some(serial_down.clone());
-                        cx.notify();
                     }
                 }),
             )
@@ -1841,8 +1944,8 @@ impl DevicitApp {
                 if let Some(pane) = this.panes.get_mut(&serial_exit) {
                     if pane.crosshair_enabled && !pane.dragging {
                         pane.pointer.set_hover(None);
+                        pane.surface_view.update(cx, |_, cx| cx.notify());
                         this.sync_system_cursor();
-                        cx.notify();
                     }
                 }
             }))
@@ -1889,63 +1992,7 @@ impl DevicitApp {
                     }
                 }
             }))
-            .child(
-                gpui::canvas(|_, _, _| (), {
-                    let entity = cx.entity();
-                    move |bounds, _, _, cx| {
-                        entity.update(cx, |this, _| {
-                            if let Some(pane) = this.panes.get_mut(&serial_bounds) {
-                                pane.video_bounds = bounds;
-                                pane.pane_width = f32::from(bounds.size.width) + RAIL_WIDTH;
-                            }
-                        });
-                    }
-                })
-                .absolute()
-                .size_full(),
-            )
-            .when_some(frame, |el, buffer| {
-                el.child(gpui::surface(buffer.0).size_full())
-            })
-            .when(frame_missing(self, serial), |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.))
-                        .text_color(theme::text_muted())
-                        .child("正在等待画面帧…"),
-                )
-            })
-            .when(crosshair_enabled, |el| {
-                el.child(self.crosshair_overlay(serial, cx))
-            })
-    }
-
-    fn crosshair_overlay(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
-        let snapshot = self
-            .panes
-            .get(serial)
-            .map(|p| p.pointer.snapshot(Instant::now()))
-            .unwrap_or(None);
-        let video_bounds = self
-            .panes
-            .get(serial)
-            .and_then(|p| p.rendered_video_bounds());
-        canvas(|_, _, _| (), {
-            let _ = cx.entity();
-            move |_, _, window, _| {
-                let (Some(snapshot), Some(bounds)) = (snapshot, video_bounds) else {
-                    return;
-                };
-                paint_crosshair(window, bounds, snapshot);
-            }
-        })
-        .absolute()
-        .size_full()
+            .when_some(surface_view, |el, view| el.child(view))
     }
 
     fn ime_drawer(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2234,7 +2281,7 @@ impl DevicitApp {
             .tooltip(Tooltip::build(label, Some("⌘⇧X")))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.focused_serial = Some(serial_owned.clone());
-                this.toggle_crosshair(&serial_owned, window);
+                this.toggle_crosshair(&serial_owned, window, cx);
                 cx.notify();
             }))
             .child(
@@ -2465,7 +2512,9 @@ impl DevicitApp {
                 cx.listener(move |this, _, _, _| {
                     this.focused_serial = Some(serial_owned.clone());
                     this.send_to(&serial_owned, InputEvent::KeyClick(code));
-                    this.vol_hold = Some((serial_owned.clone(), code, Instant::now()));
+                    let now = Instant::now();
+                    this.vol_hold = Some((serial_owned.clone(), code, now, now));
+                    this.fast_tick.store(true, Ordering::Relaxed);
                 }),
             )
             .on_mouse_up(
@@ -2965,182 +3014,5 @@ impl DevicitApp {
                 },
             )
             .into_any_element()
-    }
-}
-
-fn frame_missing(app: &DevicitApp, serial: &str) -> bool {
-    app.panes
-        .get(serial)
-        .map(|p| p.frame.is_none())
-        .unwrap_or(true)
-}
-
-fn paint_crosshair(window: &mut Window, bounds: Bounds<Pixels>, snapshot: CrosshairSnapshot) {
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    if width <= 1.0 || height <= 1.0 {
-        return;
-    }
-    let geom = geom_for_short_side(width.min(height));
-    let cx = f32::from(bounds.origin.x) + snapshot.norm_x * width;
-    let cy = f32::from(bounds.origin.y) + snapshot.norm_y * height;
-    let stroke = if snapshot.highlighted {
-        geom.stroke * 1.28
-    } else {
-        geom.stroke
-    };
-    let color = if snapshot.highlighted {
-        rgb(0xff5a47)
-    } else {
-        rgb(0xf4f5f7)
-    };
-    let outline = rgb(0x101114);
-
-    paint_crosshair_shape(window, cx, cy, geom, stroke + geom.outline, outline, 0.92);
-    paint_crosshair_shape(window, cx, cy, geom, stroke, color, 1.0);
-
-    if let Some(pulse) = snapshot.pulse {
-        let radius = geom.pulse_radius(pulse);
-        let fade = (1.0 - pulse.clamp(0.0, 1.0)).powf(1.15);
-        paint_ring(
-            window,
-            cx,
-            cy,
-            radius,
-            stroke + geom.outline,
-            outline,
-            fade * 0.9,
-        );
-        paint_ring(window, cx, cy, radius, stroke, color, fade);
-    }
-}
-
-fn paint_crosshair_shape(
-    window: &mut Window,
-    cx: f32,
-    cy: f32,
-    geom: crate::overlay::CrosshairGeom,
-    stroke: f32,
-    color: gpui::Rgba,
-    alpha: f32,
-) {
-    let mut color = color;
-    color.a = alpha;
-    paint_ring(window, cx, cy, geom.ring_r, stroke, color, alpha);
-    paint_disk(window, cx, cy, geom.center_r, color, alpha);
-    paint_line(
-        window,
-        cx - geom.arm_len,
-        cy,
-        cx - geom.gap,
-        cy,
-        stroke,
-        color,
-    );
-    paint_line(
-        window,
-        cx + geom.gap,
-        cy,
-        cx + geom.arm_len,
-        cy,
-        stroke,
-        color,
-    );
-    paint_line(
-        window,
-        cx,
-        cy - geom.arm_len,
-        cx,
-        cy - geom.gap,
-        stroke,
-        color,
-    );
-    paint_line(
-        window,
-        cx,
-        cy + geom.gap,
-        cx,
-        cy + geom.arm_len,
-        stroke,
-        color,
-    );
-}
-
-fn paint_line(
-    window: &mut Window,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    stroke: f32,
-    color: gpui::Rgba,
-) {
-    let mut builder = PathBuilder::stroke(px(stroke.max(1.0)));
-    builder.move_to(point(px(x0), px(y0)));
-    builder.line_to(point(px(x1), px(y1)));
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
-    }
-}
-
-fn paint_ring(
-    window: &mut Window,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    stroke: f32,
-    mut color: gpui::Rgba,
-    alpha: f32,
-) {
-    color.a = alpha;
-    let mut builder = PathBuilder::stroke(px(stroke.max(1.0)));
-    builder.move_to(point(px(cx + radius), px(cy)));
-    builder.arc_to(
-        point(px(radius), px(radius)),
-        px(0.),
-        true,
-        true,
-        point(px(cx - radius), px(cy)),
-    );
-    builder.arc_to(
-        point(px(radius), px(radius)),
-        px(0.),
-        true,
-        true,
-        point(px(cx + radius), px(cy)),
-    );
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
-    }
-}
-
-fn paint_disk(
-    window: &mut Window,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    mut color: gpui::Rgba,
-    alpha: f32,
-) {
-    color.a = alpha;
-    let mut builder = PathBuilder::fill();
-    builder.move_to(point(px(cx + radius), px(cy)));
-    builder.arc_to(
-        point(px(radius), px(radius)),
-        px(0.),
-        true,
-        true,
-        point(px(cx - radius), px(cy)),
-    );
-    builder.arc_to(
-        point(px(radius), px(radius)),
-        px(0.),
-        true,
-        true,
-        point(px(cx + radius), px(cy)),
-    );
-    builder.close();
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
     }
 }

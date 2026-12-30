@@ -1,6 +1,6 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -16,16 +16,22 @@ use idevice::cryptexd::{Cryptex1Assets, install_ddi};
 use idevice::rsd::RsdHandshake;
 use idevice::tcp::handle::AdapterHandle;
 use idevice::{IdeviceService, RsdService};
+use tokio::sync::mpsc as tokio_mpsc;
 
+use crate::control;
 use crate::decoder::{DecodedFrame, HevcDecoder};
-use crate::input::InputEvent;
+use crate::h264;
+use crate::h265;
+use crate::input::{InputEvent, InputSender};
 use crate::ios::{self, ddi_restore_dir, has_display_service, usb_provider};
 use crate::ios_hid::IosHid;
 
 const CLIENT_SUPPORTED_FEATURES: u64 = 140;
 
+pub type FrameCallback = Arc<dyn Fn(DecodedFrame, Duration) + Send + Sync>;
+pub type EventCallback = Arc<dyn Fn(IosEvent) + Send + Sync>;
+
 pub enum IosEvent {
-    Frame(DecodedFrame),
     Status(String),
     Error(String),
     Ended(String),
@@ -33,46 +39,54 @@ pub enum IosEvent {
 
 pub struct IosSession {
     pub name: String,
-    events: Receiver<IosEvent>,
-    input_tx: Sender<InputEvent>,
+    input_tx: Option<tokio_mpsc::UnboundedSender<InputEvent>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl IosSession {
-    pub fn start(udid: &str, fallback_name: String) -> Result<Self> {
-        let (event_tx, event_rx) = mpsc::channel();
-        let (input_tx, input_rx) = mpsc::channel();
+    pub fn start(
+        udid: &str,
+        fallback_name: String,
+        on_frame: FrameCallback,
+        on_event: EventCallback,
+    ) -> Result<Self> {
+        let (input_tx, input_rx) = tokio_mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
         let udid_owned = udid.to_string();
-        let thread = thread::spawn(move || {
-            ios::runtime().block_on(run_session(
-                udid_owned,
-                fallback_name,
-                event_tx,
-                input_rx,
-                ready_tx,
-                stop_thread,
-            ));
-        });
+        let thread = thread::Builder::new()
+            .name(format!("devicit-ios-vid-{udid}"))
+            .spawn(move || {
+                ios::runtime().block_on(run_session(
+                    udid_owned,
+                    fallback_name,
+                    on_frame,
+                    on_event,
+                    input_rx,
+                    ready_tx,
+                    stop_thread,
+                ));
+            })
+            .context("无法启动 iOS 投屏线程")?;
 
         match ready_rx.recv_timeout(Duration::from_secs(45)) {
             Ok(Ok(name)) => Ok(Self {
                 name,
-                events: event_rx,
-                input_tx,
+                input_tx: Some(input_tx),
                 stop,
                 thread: Some(thread),
             }),
             Ok(Err(err)) => {
                 stop.store(true, Ordering::Relaxed);
+                drop(input_tx);
                 let _ = thread.join();
                 Err(anyhow!(err))
             }
             Err(RecvTimeoutError::Timeout) => {
                 stop.store(true, Ordering::Relaxed);
+                drop(input_tx);
                 bail!("启动 iOS 投屏超时");
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -82,19 +96,18 @@ impl IosSession {
     }
 
     pub fn send(&self, event: InputEvent) {
-        let _ = self.input_tx.send(event);
+        if let Some(ref tx) = self.input_tx {
+            let _ = tx.send(event);
+        }
     }
 
-    pub fn input_sender(&self) -> Sender<InputEvent> {
-        self.input_tx.clone()
-    }
-
-    pub fn try_recv(&self) -> Option<IosEvent> {
-        self.events.try_recv().ok()
+    pub fn input_sender(&self) -> Option<InputSender> {
+        self.input_tx.clone().map(InputSender::Tokio)
     }
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.input_tx.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -110,18 +123,21 @@ impl Drop for IosSession {
 async fn run_session(
     udid: String,
     fallback_name: String,
-    events: Sender<IosEvent>,
-    input_rx: Receiver<InputEvent>,
+    on_frame: FrameCallback,
+    on_event: EventCallback,
+    input_rx: tokio_mpsc::UnboundedReceiver<InputEvent>,
     ready_tx: Sender<Result<String, String>>,
     stop: Arc<AtomicBool>,
 ) {
     match start_media(&udid, &fallback_name).await {
         Ok(started) => {
             let _ = ready_tx.send(Ok(started.name.clone()));
-            if let Err(err) = pump_session(started, events.clone(), input_rx, stop).await {
-                let _ = events.send(IosEvent::Ended(err.to_string()));
+            if let Err(err) =
+                pump_session(started, on_frame, on_event.clone(), input_rx, stop).await
+            {
+                on_event(IosEvent::Ended(err.to_string()));
             } else {
-                let _ = events.send(IosEvent::Ended("连接已断开".into()));
+                on_event(IosEvent::Ended("连接已断开".into()));
             }
         }
         Err(err) => {
@@ -268,68 +284,121 @@ async fn mount_ddi(adapter: &mut AdapterHandle, handshake: &mut RsdHandshake) ->
     Ok(())
 }
 
+fn is_touch_move(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::Touch {
+            action: control::ACTION_MOVE,
+            ..
+        }
+    )
+}
+
+fn coalesce_ios_inputs(batch: Vec<InputEvent>) -> Vec<InputEvent> {
+    let mut out: Vec<InputEvent> = Vec::with_capacity(batch.len());
+    for event in batch {
+        if is_touch_move(&event) && out.last().is_some_and(is_touch_move) {
+            out.pop();
+            out.push(event);
+            continue;
+        }
+        if let InputEvent::Scroll {
+            x,
+            y,
+            width,
+            height,
+            h,
+            v,
+        } = event
+        {
+            if let Some(InputEvent::Scroll {
+                x: lx,
+                y: ly,
+                width: lw,
+                height: lh,
+                h: lh_delta,
+                v: lv_delta,
+            }) = out.last_mut()
+            {
+                *lx = x;
+                *ly = y;
+                *lw = width;
+                *lh = height;
+                *lh_delta += h;
+                *lv_delta += v;
+                continue;
+            }
+        }
+        out.push(event);
+    }
+    out
+}
+
 async fn pump_session(
     mut started: StartedSession,
-    events: Sender<IosEvent>,
-    input_rx: Receiver<InputEvent>,
+    on_frame: FrameCallback,
+    on_event: EventCallback,
+    mut hid_rx: tokio_mpsc::UnboundedReceiver<InputEvent>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
-    let mut depacketizer = HevcDepacketizer::new();
-    let mut decoder = HevcDecoder::new();
-    let started_at = Instant::now();
-    let mut frames = 0u32;
-    let mut media_ssrc = 0u32;
-    let mut highest_seq = 0u16;
-    let mut last_rctl = Instant::now() - Duration::from_millis(50);
-    let mut last_liveness = Instant::now() - Duration::from_secs(1);
-    const VIDEO_SENDER_PORT: u16 = 50001;
+    // Share latest frame dimensions with the independent HID task so HID sleeps never block video UDP.
+    let frame_size = Arc::new(AtomicU64::new(0));
+    let decoded_frames = Arc::new(AtomicU32::new(0));
 
-    while !stop.load(Ordering::Relaxed) {
-        while let Ok(event) = input_rx.try_recv() {
-            match started.hid.handle(event).await {
-                Ok(Some(msg)) => {
-                    let _ = events.send(IosEvent::Status(msg));
+    let hid_stop = stop.clone();
+    let hid_frame_size = frame_size.clone();
+    let hid_event = on_event.clone();
+    let mut hid = started.hid;
+    let hid_task = tokio::spawn(async move {
+        while !hid_stop.load(Ordering::Relaxed) {
+            let Some(first) = hid_rx.recv().await else {
+                break;
+            };
+            let mut batch = vec![first];
+            while let Ok(ev) = hid_rx.try_recv() {
+                batch.push(ev);
+            }
+            let packed = hid_frame_size.load(Ordering::Relaxed);
+            if packed != 0 {
+                hid.set_frame_size((packed >> 32) as u32, (packed & 0xffff_ffff) as u32);
+            }
+            for event in coalesce_ios_inputs(batch) {
+                if hid_stop.load(Ordering::Relaxed) {
+                    break;
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    let _ = events.send(IosEvent::Error(err.to_string()));
+                match hid.handle(event).await {
+                    Ok(Some(msg)) => hid_event(IosEvent::Status(msg)),
+                    Ok(None) => {}
+                    Err(err) => hid_event(IosEvent::Error(err.to_string())),
                 }
             }
         }
-        if started_at.elapsed() > Duration::from_secs(12) && frames == 0 {
-            bail!("等待 iOS 画面超时。请解锁手机，并退出正在使用相机或麦克风的 App。");
+    });
+
+    let mut depacketizer = HevcDepacketizer::new();
+    let cb_frame_size = frame_size.clone();
+    let cb_decoded_frames = decoded_frames.clone();
+    let mut decoder = HevcDecoder::with_async_callback(move |frame, decode_time| {
+        let packed = ((frame.width as u64) << 32) | (frame.height as u64);
+        cb_frame_size.store(packed, Ordering::Relaxed);
+        let n = cb_decoded_frames.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 {
+            log::info!("iOS first frame {}x{}", frame.width, frame.height);
         }
-        if last_rctl.elapsed() >= Duration::from_millis(50) {
-            let clock_ms = (started_at.elapsed().as_millis() as u16).wrapping_add(1);
-            let report = build_rctl(
-                started.our_ssrc,
-                clock_ms,
-                frames.min(u16::MAX as u32) as u16,
-                highest_seq,
-            );
-            let _ = started
-                .video_udp
-                .send_to(VIDEO_SENDER_PORT, report)
-                .await;
-            last_rctl = Instant::now();
-        }
-        if last_liveness.elapsed() >= Duration::from_secs(1) {
-            let blocks = if media_ssrc == 0 {
-                Vec::new()
-            } else {
-                vec![ReportBlock {
-                    source_ssrc: media_ssrc,
-                    highest_seq: highest_seq as u32,
-                    ..ReportBlock::default()
-                }]
-            };
-            let report = build_liveness(started.our_ssrc, "devicit", &blocks);
-            let _ = started
-                .video_udp
-                .send_to(VIDEO_SENDER_PORT, report)
-                .await;
-            last_liveness = Instant::now();
-        }
+        on_frame(frame, decode_time);
+    });
+
+    let started_at = Instant::now();
+    let mut media_ssrc = 0u32;
+    let mut highest_seq = 0u16;
+    const VIDEO_SENDER_PORT: u16 = 50001;
+
+    let mut rctl_interval = tokio::time::interval(Duration::from_millis(50));
+    rctl_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut liveness_interval = tokio::time::interval(Duration::from_secs(1));
+    liveness_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    while !stop.load(Ordering::Relaxed) {
         tokio::select! {
             biased;
             datagram = started.video_udp.recv() => {
@@ -350,32 +419,41 @@ async fn pump_session(
                                 continue;
                             }
                             let pts_us = (pkt.timestamp as u64).saturating_mul(1_000_000) / 90_000;
-                            for unit in split_access_units(&annexb) {
-                                if let Err(err) = decoder.decode(&unit, pts_us) {
-                                    log::warn!("hevc decode: {err}");
-                                    continue;
-                                }
-                                if let Some(frame) = decoder.latest_slot().lock().take() {
-                                    started.hid.set_frame_size(frame.width, frame.height);
-                                    frames += 1;
-                                    if frames == 1 {
-                                        log::info!(
-                                            "iOS first frame {}x{}",
-                                            frame.width,
-                                            frame.height
-                                        );
+                            let nals = h264::split_nals(&annexb);
+                            let mut start = 0;
+                            let mut submitted = false;
+                            for i in 0..nals.len() {
+                                if h265::nal_type(nals[i]) == 35 && start < i {
+                                    if let Err(err) = decoder.decode_nals(&nals[start..i], pts_us) {
+                                        log::warn!("hevc decode: {err}");
+                                    } else {
+                                        submitted = true;
                                     }
-                                    let ack = build_frame_ack(started.our_ssrc, pkt.timestamp);
-                                    let _ = started
-                                        .video_udp
-                                        .send_to(VIDEO_SENDER_PORT, ack)
-                                        .await;
-                                    let _ = events.send(IosEvent::Frame(frame));
+                                    start = i;
                                 }
+                            }
+                            if start < nals.len() {
+                                if let Err(err) = decoder.decode_nals(&nals[start..], pts_us) {
+                                    log::warn!("hevc decode: {err}");
+                                } else {
+                                    submitted = true;
+                                }
+                            }
+                            if submitted {
+                                let ack = build_frame_ack(started.our_ssrc, pkt.timestamp);
+                                let _ = started
+                                    .video_udp
+                                    .send_to(VIDEO_SENDER_PORT, ack)
+                                    .await;
                             }
                         }
                     }
-                    Err(err) => bail!("视频流中断: {err}"),
+                    Err(err) => {
+                        stop.store(true, Ordering::Relaxed);
+                        hid_task.abort();
+                        drop(decoder);
+                        bail!("视频流中断: {err}");
+                    }
                 }
             }
             datagram = started.audio_udp.recv() => {
@@ -383,39 +461,55 @@ async fn pump_session(
                     log::warn!("audio rtp recv failed");
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(8)) => {
+            _ = rctl_interval.tick() => {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
+                let frames = decoded_frames.load(Ordering::Relaxed);
+                if started_at.elapsed() > Duration::from_secs(12) && frames == 0 {
+                    stop.store(true, Ordering::Relaxed);
+                    hid_task.abort();
+                    drop(decoder);
+                    bail!("等待 iOS 画面超时。请解锁手机，并退出正在使用相机或麦克风的 App。");
+                }
+                let clock_ms = (started_at.elapsed().as_millis() as u16).wrapping_add(1);
+                let report = build_rctl(
+                    started.our_ssrc,
+                    clock_ms,
+                    frames.min(u16::MAX as u32) as u16,
+                    highest_seq,
+                );
+                let _ = started
+                    .video_udp
+                    .send_to(VIDEO_SENDER_PORT, report)
+                    .await;
+            }
+            _ = liveness_interval.tick() => {
+                let blocks = if media_ssrc == 0 {
+                    Vec::new()
+                } else {
+                    vec![ReportBlock {
+                        source_ssrc: media_ssrc,
+                        highest_seq: highest_seq as u32,
+                        ..ReportBlock::default()
+                    }]
+                };
+                let report = build_liveness(started.our_ssrc, "devicit", &blocks);
+                let _ = started
+                    .video_udp
+                    .send_to(VIDEO_SENDER_PORT, report)
+                    .await;
             }
         }
     }
 
+    stop.store(true, Ordering::Relaxed);
+    hid_task.abort();
+    drop(decoder);
     let _ = started.display.stop_media_stream().await;
     let _ = started.adapter;
     let _ = started.handshake;
     Ok(())
-}
-
-fn split_access_units(data: &[u8]) -> Vec<Vec<u8>> {
-    let nals = crate::h264::split_nals(data);
-    if nals.is_empty() {
-        return Vec::new();
-    }
-    let mut units = Vec::new();
-    let mut current = Vec::new();
-    for nal in nals {
-        let ty = crate::h265::nal_type(nal);
-        if ty == 35 && !current.is_empty() {
-            units.push(crate::h264::to_annexb_unit(&current));
-            current.clear();
-        }
-        current.push(nal.to_vec());
-    }
-    if !current.is_empty() {
-        units.push(crate::h264::to_annexb_unit(&current));
-    }
-    units
 }
 
 fn pretty_ios_error(message: &str) -> String {
@@ -426,5 +520,82 @@ fn pretty_ios_error(message: &str) -> String {
         "请打开开发者模式并解锁手机后重试".into()
     } else {
         message.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesces_moves_and_scrolls_preserving_order() {
+        let batch = vec![
+            InputEvent::Touch {
+                action: control::ACTION_DOWN,
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 200,
+                pressure: 1.0,
+            },
+            InputEvent::Touch {
+                action: control::ACTION_MOVE,
+                x: 11,
+                y: 21,
+                width: 100,
+                height: 200,
+                pressure: 1.0,
+            },
+            InputEvent::Touch {
+                action: control::ACTION_MOVE,
+                x: 15,
+                y: 25,
+                width: 100,
+                height: 200,
+                pressure: 1.0,
+            },
+            InputEvent::Touch {
+                action: control::ACTION_UP,
+                x: 15,
+                y: 25,
+                width: 100,
+                height: 200,
+                pressure: 0.0,
+            },
+            InputEvent::Scroll {
+                x: 50,
+                y: 50,
+                width: 100,
+                height: 200,
+                h: 0.5,
+                v: 1.0,
+            },
+            InputEvent::Scroll {
+                x: 50,
+                y: 52,
+                width: 100,
+                height: 200,
+                h: 0.5,
+                v: 2.5,
+            },
+        ];
+        let out = coalesce_ios_inputs(batch);
+        assert_eq!(out.len(), 4);
+        match &out[1] {
+            InputEvent::Touch {
+                action, x, y, ..
+            } => {
+                assert_eq!(*action, control::ACTION_MOVE);
+                assert_eq!((*x, *y), (15, 25));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match &out[3] {
+            InputEvent::Scroll { h, v, .. } => {
+                assert!((*h - 1.0).abs() < 1e-5);
+                assert!((*v - 3.5).abs() < 1e-5);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

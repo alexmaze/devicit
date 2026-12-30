@@ -135,10 +135,6 @@ impl VideoEncoder {
         if status != 0 {
             bail!("VideoToolbox 编码失败: {status}");
         }
-        let complete = unsafe { self.session.complete_frames(pts) };
-        if complete != 0 {
-            bail!("VideoToolbox 完成编码失败: {complete}");
-        }
         Ok(self.pending.lock().drain(..).collect())
     }
 

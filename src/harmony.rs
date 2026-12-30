@@ -1,12 +1,32 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow, bail};
+use parking_lot::Mutex;
 
 use crate::device::MirrorDevice;
 use crate::hdc::{self, HdcTarget};
 use crate::paths::{ensure_dir, harmony_asset_dir};
 use crate::prefs::{Prefs, QualityPreset};
+
+#[derive(Default)]
+struct HarmonyDeviceCache {
+    info: HashMap<String, (String, String)>,
+    uitest_version: HashMap<String, String>,
+    arch: HashMap<String, String>,
+    cloud: HashMap<String, bool>,
+    screen: HashMap<String, (u16, u16)>,
+    working_server: HashMap<String, &'static str>,
+    pushed_agent: HashMap<String, &'static str>,
+    pushed_server: HashMap<String, &'static str>,
+}
+
+fn device_cache() -> &'static Mutex<HarmonyDeviceCache> {
+    static CACHE: OnceLock<Mutex<HarmonyDeviceCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HarmonyDeviceCache::default()))
+}
 
 pub const REMOTE_DIR: &str = "/data/local/tmp";
 pub const REMOTE_AGENT: &str = "/data/local/tmp/agent.so";
@@ -149,6 +169,30 @@ impl CaptureParams {
 
 pub fn list_devices(hdc: &Path) -> Result<Vec<MirrorDevice>> {
     let targets = hdc::list_targets(hdc)?;
+    let present: HashSet<&str> = targets
+        .iter()
+        .filter(|t| t.usb && matches!(t.state, hdc::TargetState::Connected))
+        .map(|t| t.serial.as_str())
+        .collect();
+    {
+        let mut cache = device_cache().lock();
+        cache.info.retain(|s, _| present.contains(s.as_str()));
+        cache
+            .uitest_version
+            .retain(|s, _| present.contains(s.as_str()));
+        cache.arch.retain(|s, _| present.contains(s.as_str()));
+        cache.cloud.retain(|s, _| present.contains(s.as_str()));
+        cache.screen.retain(|s, _| present.contains(s.as_str()));
+        cache
+            .working_server
+            .retain(|s, _| present.contains(s.as_str()));
+        cache
+            .pushed_agent
+            .retain(|s, _| present.contains(s.as_str()));
+        cache
+            .pushed_server
+            .retain(|s, _| present.contains(s.as_str()));
+    }
     Ok(targets.iter().map(|target| inspect_target(hdc, target)).collect())
 }
 
@@ -162,6 +206,9 @@ fn inspect_target(hdc: &Path, target: &HdcTarget) -> MirrorDevice {
     }
     if !matches!(target.state, hdc::TargetState::Connected) {
         return MirrorDevice::from_hdc(target, "HarmonyOS 设备".into(), target.serial.clone());
+    }
+    if let Some((name, detail)) = device_cache().lock().info.get(&target.serial).cloned() {
+        return MirrorDevice::from_hdc(target, name, detail);
     }
     let name = hdc::param(hdc, &target.serial, "const.product.name")
         .ok()
@@ -179,16 +226,31 @@ fn inspect_target(hdc: &Path, target: &HdcTarget) -> MirrorDevice {
     } else {
         format!("{model} · {}", target.serial)
     };
+    if name != "HarmonyOS 设备" || !model.is_empty() {
+        device_cache()
+            .lock()
+            .info
+            .insert(target.serial.clone(), (name.clone(), detail.clone()));
+    }
     MirrorDevice::from_hdc(target, name, detail)
 }
 
+#[allow(dead_code)]
 pub fn find_hdc(prefs: &Prefs) -> Result<PathBuf> {
     hdc::find_hdc(prefs)
 }
 
 pub fn uitest_version(hdc: &Path, serial: &str) -> Result<String> {
+    if let Some(cached) = device_cache().lock().uitest_version.get(serial).cloned() {
+        return Ok(cached);
+    }
     let out = hdc::shell(hdc, serial, "/system/bin/uitest --version")?;
-    parse_version(&out).ok_or_else(|| anyhow!("无法读取 uitest 版本: {}", out.trim()))
+    let ver = parse_version(&out).ok_or_else(|| anyhow!("无法读取 uitest 版本: {}", out.trim()))?;
+    device_cache()
+        .lock()
+        .uitest_version
+        .insert(serial.to_string(), ver.clone());
+    Ok(ver)
 }
 
 pub fn parse_version(text: &str) -> Option<String> {
@@ -249,17 +311,48 @@ pub fn server_candidates(version: &str) -> Vec<&'static str> {
     }
 }
 
+pub fn server_candidates_for(serial: &str, version: &str) -> Vec<&'static str> {
+    let mut list = server_candidates(version);
+    if let Some(preferred) = device_cache().lock().working_server.get(serial).copied() {
+        if let Some(pos) = list.iter().position(|&s| s == preferred) {
+            list.remove(pos);
+            list.insert(0, preferred);
+        }
+    }
+    list
+}
+
+pub fn remember_working_server(serial: &str, server: &'static str) {
+    device_cache()
+        .lock()
+        .working_server
+        .insert(serial.to_string(), server);
+}
+
+pub fn invalidate_push_cache(serial: &str) {
+    let mut cache = device_cache().lock();
+    cache.pushed_agent.remove(serial);
+    cache.pushed_server.remove(serial);
+}
+
 pub fn extract_assets() -> Result<PathBuf> {
-    let dir = harmony_asset_dir();
-    ensure_dir(&dir)?;
-    ensure_dir(&dir.join("libscrcpy"))?;
-    for asset in AGENTS {
-        write_asset(&dir.join(asset.name), asset.bytes)?;
+    static EXTRACTED: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    match EXTRACTED.get_or_init(|| {
+        let dir = harmony_asset_dir();
+        ensure_dir(&dir).map_err(|e| e.to_string())?;
+        ensure_dir(&dir.join("libscrcpy")).map_err(|e| e.to_string())?;
+        for asset in AGENTS {
+            write_asset(&dir.join(asset.name), asset.bytes).map_err(|e| e.to_string())?;
+        }
+        for asset in SERVERS {
+            write_asset(&dir.join("libscrcpy").join(asset.name), asset.bytes)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(dir)
+    }) {
+        Ok(dir) => Ok(dir.clone()),
+        Err(err) => bail!("{err}"),
     }
-    for asset in SERVERS {
-        write_asset(&dir.join("libscrcpy").join(asset.name), asset.bytes)?;
-    }
-    Ok(dir)
 }
 
 fn write_asset(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -282,10 +375,17 @@ pub fn local_server_path(name: &str) -> PathBuf {
 }
 
 pub fn device_arch(hdc: &Path, serial: &str) -> String {
-    hdc::shell(hdc, serial, "uname -m")
+    if let Some(cached) = device_cache().lock().arch.get(serial).cloned() {
+        return cached;
+    }
+    let arch = hdc::shell(hdc, serial, "uname -m")
         .unwrap_or_default()
         .trim()
-        .to_string()
+        .to_string();
+    if !arch.is_empty() {
+        device_cache().lock().arch.insert(serial.to_string(), arch.clone());
+    }
+    arch
 }
 
 pub fn wakeup(hdc: &Path, serial: &str) {
@@ -293,8 +393,13 @@ pub fn wakeup(hdc: &Path, serial: &str) {
 }
 
 pub fn screen_size(hdc: &Path, serial: &str) -> Option<(u16, u16)> {
+    if let Some(&cached) = device_cache().lock().screen.get(serial) {
+        return Some(cached);
+    }
     let dump = hdc::shell(hdc, serial, "hidumper -s RenderService -a screen").ok()?;
-    parse_screen_size(&dump)
+    let size = parse_screen_size(&dump)?;
+    device_cache().lock().screen.insert(serial.to_string(), size);
+    Some(size)
 }
 
 pub fn parse_screen_size(dump: &str) -> Option<(u16, u16)> {
@@ -335,33 +440,55 @@ pub fn set_stay_awake(hdc: &Path, serial: &str, enabled: bool) -> Result<()> {
 }
 
 pub fn is_cloud_device(hdc: &Path, serial: &str) -> bool {
-    hdc::shell(hdc, serial, "file /system/lib64/libCPHMediaEngine.z.so")
+    if let Some(&cached) = device_cache().lock().cloud.get(serial) {
+        return cached;
+    }
+    let cloud = hdc::shell(hdc, serial, "file /system/lib64/libCPHMediaEngine.z.so")
         .map(|out| !out.contains("No such file or directory"))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    device_cache().lock().cloud.insert(serial.to_string(), cloud);
+    cloud
 }
 
 pub fn push_agent(hdc: &Path, serial: &str, version: &str) -> Result<()> {
     extract_assets()?;
     let arch = device_arch(hdc, serial);
     let name = agent_name(version, &arch);
+    if device_cache().lock().pushed_agent.get(serial).copied() == Some(name) {
+        return Ok(());
+    }
     let local = local_agent_path(name);
     if !local.is_file() {
         bail!("缺少 uitest agent: {name}");
     }
-    hdc::file_send(hdc, serial, &local, REMOTE_AGENT)
+    hdc::file_send(hdc, serial, &local, REMOTE_AGENT)?;
+    device_cache()
+        .lock()
+        .pushed_agent
+        .insert(serial.to_string(), name);
+    Ok(())
 }
 
-pub fn push_server(hdc: &Path, serial: &str, name: &str) -> Result<()> {
+pub fn push_server(hdc: &Path, serial: &str, name: &'static str) -> Result<()> {
     extract_assets()?;
-    let local = if is_cloud_device(hdc, serial) {
-        local_server_path("libscrcpy_server_emulator.z.so")
+    let actual_name = if is_cloud_device(hdc, serial) {
+        "libscrcpy_server_emulator.z.so"
     } else {
-        local_server_path(name)
+        name
     };
-    if !local.is_file() {
-        bail!("缺少投屏组件: {name}");
+    if device_cache().lock().pushed_server.get(serial).copied() == Some(actual_name) {
+        return Ok(());
     }
-    hdc::file_send(hdc, serial, &local, REMOTE_SERVER)
+    let local = local_server_path(actual_name);
+    if !local.is_file() {
+        bail!("缺少投屏组件: {actual_name}");
+    }
+    hdc::file_send(hdc, serial, &local, REMOTE_SERVER)?;
+    device_cache()
+        .lock()
+        .pushed_server
+        .insert(serial.to_string(), actual_name);
+    Ok(())
 }
 
 #[cfg(test)]

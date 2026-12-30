@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -7,9 +8,15 @@ use idevice::services::amfi::AmfiClient;
 use idevice::services::lockdown::LockdownClient;
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection};
 use idevice::{IdeviceService, provider::UsbmuxdProvider};
+use parking_lot::Mutex;
 use tokio::runtime::Runtime;
 
 use crate::device::{DeviceState, MirrorDevice, Platform};
+
+fn device_cache() -> &'static Mutex<HashMap<String, MirrorDevice>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, MirrorDevice>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 pub fn runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
@@ -43,9 +50,20 @@ async fn list_devices_async() -> Result<Vec<MirrorDevice>> {
         .await
         .map_err(|_| anyhow!("列出 iOS 设备超时"))?
         .context("无法列出 iOS 设备")?;
-    let mut out = Vec::new();
+    let present: HashSet<String> = devices.iter().map(|d| d.udid.clone()).collect();
+    device_cache().lock().retain(|udid, _| present.contains(udid));
+
+    let mut out = Vec::with_capacity(devices.len());
     for device in devices {
         let usb = matches!(device.connection_type, Connection::Usb);
+        if usb {
+            if let Some(cached) = device_cache().lock().get(&device.udid).cloned() {
+                if matches!(cached.state, DeviceState::Ready | DeviceState::Unsupported) {
+                    out.push(cached);
+                    continue;
+                }
+            }
+        }
         let info = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             inspect_device(&device.udid, usb),
@@ -60,6 +78,9 @@ async fn list_devices_async() -> Result<Vec<MirrorDevice>> {
             usb,
             reason: "读取 iPhone 信息超时，请解锁后重试".into(),
         });
+        if usb && matches!(info.state, DeviceState::Ready | DeviceState::Unsupported) {
+            device_cache().lock().insert(device.udid.clone(), info.clone());
+        }
         out.push(info);
     }
     Ok(out)

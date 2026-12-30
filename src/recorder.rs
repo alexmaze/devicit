@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -10,7 +10,8 @@ use crate::paths::{ensure_dir, movies_dir};
 
 pub struct Recorder {
     path: PathBuf,
-    file: File,
+    file: BufWriter<File>,
+    written: u64,
     sps: Vec<u8>,
     pps: Vec<u8>,
     width: u32,
@@ -18,6 +19,7 @@ pub struct Recorder {
     samples: Vec<Sample>,
     mdat_start: u64,
     started: bool,
+    avcc_buf: Vec<u8>,
 }
 
 struct Sample {
@@ -41,7 +43,8 @@ impl Recorder {
         let file = File::create(&path).with_context(|| format!("无法创建 {}", path.display()))?;
         Ok(Self {
             path,
-            file,
+            file: BufWriter::with_capacity(256 * 1024, file),
+            written: 0,
             sps: Vec::new(),
             pps: Vec::new(),
             width: 0,
@@ -49,9 +52,11 @@ impl Recorder {
             samples: Vec::new(),
             mdat_start: 0,
             started: false,
+            avcc_buf: Vec::with_capacity(64 * 1024),
         })
     }
 
+    #[allow(dead_code)]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -91,14 +96,33 @@ impl Recorder {
             self.write_header()?;
             self.started = true;
         }
-        let nals = h264::sample_nals(data);
-        if nals.is_empty() {
+        if !h264::write_sample_avcc(data, &mut self.avcc_buf) {
             return Ok(());
         }
-        let refs: Vec<&[u8]> = nals.iter().map(|n| n.as_slice()).collect();
-        let avcc = h264::to_avcc(&refs);
-        let offset = self.file.stream_position()?;
-        self.file.write_all(&avcc)?;
+        let offset = self.written;
+        self.file.write_all(&self.avcc_buf)?;
+        self.written += self.avcc_buf.len() as u64;
+        self.samples.push(Sample {
+            offset,
+            size: self.avcc_buf.len() as u32,
+            pts_us,
+            key,
+        });
+        Ok(())
+    }
+
+    /// Fast path for data that is already AVCC length-prefixed (e.g. VideoToolbox encoder output).
+    pub fn push_avcc_packet(&mut self, avcc: &[u8], pts_us: u64, key: bool) -> Result<()> {
+        if self.sps.is_empty() || self.pps.is_empty() || avcc.is_empty() {
+            return Ok(());
+        }
+        if !self.started {
+            self.write_header()?;
+            self.started = true;
+        }
+        let offset = self.written;
+        self.file.write_all(avcc)?;
+        self.written += avcc.len() as u64;
         self.samples.push(Sample {
             offset,
             size: avcc.len() as u32,
@@ -110,12 +134,17 @@ impl Recorder {
 
     pub fn finish(mut self) -> Result<PathBuf> {
         if !self.started || self.samples.is_empty() {
+            drop(self.file);
             let _ = std::fs::remove_file(&self.path);
             bail!("没有可保存的录屏数据");
         }
-        let mdat_end = self.file.stream_position()?;
-        let mdat_size = (mdat_end - self.mdat_start) as u32;
+        self.file.flush()?;
+        let mdat_end = self.written;
+        let mdat_size = mdat_end - self.mdat_start;
         self.file.seek(SeekFrom::Start(self.mdat_start))?;
+        // 16-byte ISO BMFF 64-bit extended size box header supports recordings > 4GB seamlessly.
+        self.file.write_all(&1u32.to_be_bytes())?;
+        self.file.write_all(b"mdat")?;
         self.file.write_all(&mdat_size.to_be_bytes())?;
         self.file.seek(SeekFrom::Start(mdat_end))?;
         let moov = build_moov(
@@ -133,9 +162,12 @@ impl Recorder {
     fn write_header(&mut self) -> Result<()> {
         let ftyp = box_ftyp();
         self.file.write_all(&ftyp)?;
-        self.mdat_start = self.file.stream_position()?;
-        self.file.write_all(&0u32.to_be_bytes())?;
+        self.written += ftyp.len() as u64;
+        self.mdat_start = self.written;
+        self.file.write_all(&1u32.to_be_bytes())?;
         self.file.write_all(b"mdat")?;
+        self.file.write_all(&0u64.to_be_bytes())?;
+        self.written += 16;
         Ok(())
     }
 }
@@ -221,23 +253,29 @@ fn write_tkhd(out: &mut Vec<u8>, width: u32, height: u32, duration: u32) {
         b.extend_from_slice(&0u16.to_be_bytes());
         b.extend_from_slice(&0u16.to_be_bytes());
         b.extend_from_slice(&0u16.to_be_bytes());
-        write_matrix(b, rotation_for(width, height));
+        // Decoded/encoded video frames are already upright in both portrait and landscape.
+        write_matrix(b, 0);
         b.extend_from_slice(&(width << 16).to_be_bytes());
         b.extend_from_slice(&(height << 16).to_be_bytes());
     });
 }
 
-fn rotation_for(width: u32, height: u32) -> u32 {
-    if width > height { 90 } else { 0 }
-}
-
 fn write_mdhd(out: &mut Vec<u8>, samples: &[Sample]) {
+    let dur = duration_us(samples);
     write_box(out, b"mdhd", |b| {
-        b.extend_from_slice(&[0, 0, 0, 0]);
-        b.extend_from_slice(&0u32.to_be_bytes());
-        b.extend_from_slice(&0u32.to_be_bytes());
-        b.extend_from_slice(&1_000_000u32.to_be_bytes());
-        b.extend_from_slice(&(duration_us(samples) as u32).to_be_bytes());
+        if dur > u32::MAX as u64 {
+            b.extend_from_slice(&[1, 0, 0, 0]);
+            b.extend_from_slice(&0u64.to_be_bytes());
+            b.extend_from_slice(&0u64.to_be_bytes());
+            b.extend_from_slice(&1_000_000u32.to_be_bytes());
+            b.extend_from_slice(&dur.to_be_bytes());
+        } else {
+            b.extend_from_slice(&[0, 0, 0, 0]);
+            b.extend_from_slice(&0u32.to_be_bytes());
+            b.extend_from_slice(&0u32.to_be_bytes());
+            b.extend_from_slice(&1_000_000u32.to_be_bytes());
+            b.extend_from_slice(&(dur as u32).to_be_bytes());
+        }
         b.extend_from_slice(&0x55c4u16.to_be_bytes());
         b.extend_from_slice(&0u16.to_be_bytes());
     });
@@ -383,13 +421,24 @@ fn write_stsz(out: &mut Vec<u8>, samples: &[Sample]) {
 }
 
 fn write_stco(out: &mut Vec<u8>, samples: &[Sample]) {
-    write_box(out, b"stco", |b| {
-        b.extend_from_slice(&[0, 0, 0, 0]);
-        b.extend_from_slice(&(samples.len() as u32).to_be_bytes());
-        for s in samples {
-            b.extend_from_slice(&(s.offset as u32).to_be_bytes());
-        }
-    });
+    let needs_64 = samples.iter().any(|s| s.offset > u32::MAX as u64);
+    if needs_64 {
+        write_box(out, b"co64", |b| {
+            b.extend_from_slice(&[0, 0, 0, 0]);
+            b.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+            for s in samples {
+                b.extend_from_slice(&s.offset.to_be_bytes());
+            }
+        });
+    } else {
+        write_box(out, b"stco", |b| {
+            b.extend_from_slice(&[0, 0, 0, 0]);
+            b.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+            for s in samples {
+                b.extend_from_slice(&(s.offset as u32).to_be_bytes());
+            }
+        });
+    }
 }
 
 fn write_stss(out: &mut Vec<u8>, samples: &[Sample]) {
@@ -438,4 +487,50 @@ fn write_box(out: &mut Vec<u8>, kind: &[u8; 4], f: impl FnOnce(&mut Vec<u8>)) {
     f(out);
     let size = (out.len() - start) as u32;
     out[start..start + 4].copy_from_slice(&size.to_be_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_co64_for_offsets_over_4gb() {
+        let small = vec![Sample {
+            offset: 40,
+            size: 100,
+            pts_us: 0,
+            key: true,
+        }];
+        let mut out_small = Vec::new();
+        write_stco(&mut out_small, &small);
+        assert_eq!(&out_small[4..8], b"stco");
+
+        let large = vec![Sample {
+            offset: u32::MAX as u64 + 128,
+            size: 100,
+            pts_us: 0,
+            key: true,
+        }];
+        let mut out_large = Vec::new();
+        write_stco(&mut out_large, &large);
+        assert_eq!(&out_large[4..8], b"co64");
+    }
+
+    #[test]
+    fn landscape_moov_uses_identity_matrix() {
+        let samples = vec![Sample {
+            offset: 40,
+            size: 16,
+            pts_us: 0,
+            key: true,
+        }];
+        let moov = build_moov(&[0x67, 0x64, 0x00, 0x28], &[0x68, 0xee], 1920, 1080, &samples);
+        let tkhd_pos = moov.windows(4).position(|w| w == b"tkhd").unwrap();
+        // matrix starts at tkhd header (4) + version/flags(4) + fields(36) = +44 bytes after "tkhd"
+        let matrix_start = tkhd_pos + 4 + 4 + 36;
+        let a = i32::from_be_bytes(moov[matrix_start..matrix_start + 4].try_into().unwrap());
+        let b = i32::from_be_bytes(moov[matrix_start + 4..matrix_start + 8].try_into().unwrap());
+        assert_eq!(a, 0x0001_0000);
+        assert_eq!(b, 0);
+    }
 }
