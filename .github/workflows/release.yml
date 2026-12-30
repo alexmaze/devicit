@@ -1,0 +1,127 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
+      - '**/*.md'
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump strategy'
+        type: choice
+        default: auto
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+      version:
+        description: 'Optional explicit SemVer version (e.g. 1.0.0)'
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish macOS Release
+    runs-on: macos-15
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version
+        id: version
+        run: |
+          BUMP="${{ inputs.bump || 'auto' }}"
+          EXPLICIT_VERSION="${{ inputs.version || '' }}"
+          ARGS=(--bump "$BUMP" --github-output "$GITHUB_OUTPUT")
+          if [ -n "$EXPLICIT_VERSION" ]; then
+            ARGS+=(--version "$EXPLICIT_VERSION")
+          fi
+          python3 scripts/next-version.py "${ARGS[@]}"
+
+      - name: Skip release
+        if: steps.version.outputs.should_release != 'true'
+        run: echo "No new release needed for this commit."
+
+      - name: Install Rust toolchain
+        if: steps.version.outputs.should_release == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        if: steps.version.outputs.should_release == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        if: steps.version.outputs.should_release == 'true'
+        run: cargo test --locked
+
+      - name: Build & package macOS release artifacts
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TARGET: aarch64-apple-darwin
+        run: |
+          chmod +x scripts/package-macos.sh
+          ./scripts/package-macos.sh --release-artifacts
+
+      - name: Create and push git tag
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "$TAG"
+
+      - name: Create GitHub Release
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+        run: |
+          DMG="dist/Devicit-${TAG}-macos-arm64.dmg"
+          ZIP="dist/Devicit-${TAG}-macos-arm64.zip"
+          SUMS="dist/SHA256SUMS.txt"
+
+          NOTES_FILE="$(mktemp)"
+          cat <<'EOF' > "$NOTES_FILE"
+          ### 安装说明（macOS Apple Silicon）
+          - 下载 `.dmg` 打开后将 **Devicit.app** 拖入 **Applications**，或解压 `.zip` 直接运行。
+          - 本发布包使用 ad-hoc 签名；首次打开若 macOS 提示“无法验证开发者”或“已损坏”，请执行：
+            ```zsh
+            xattr -cr /Applications/Devicit.app
+            ```
+            然后重新打开即可。
+          EOF
+
+          GH_ARGS=(
+            release create "$TAG"
+            "$DMG" "$ZIP" "$SUMS"
+            --title "Devicit $TAG"
+            --notes-file "$NOTES_FILE"
+            --generate-notes
+          )
+          if [ -n "$PREV_TAG" ]; then
+            GH_ARGS+=(--notes-start-tag "$PREV_TAG")
+          fi
+          gh "${GH_ARGS[@]}"
+          rm -f "$NOTES_FILE"
