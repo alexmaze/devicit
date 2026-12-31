@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::adb;
-use crate::device::MirrorDevice;
+use crate::device::{DeviceState, MirrorDevice, Platform};
 use crate::harmony;
 use crate::hdc;
 use crate::ios;
@@ -18,6 +19,7 @@ const MISSING_TOOL_BACKOFF: Duration = Duration::from_secs(10);
 pub(super) enum DiscoveryCmd {
     SetAdb(PathBuf),
     SetHdc(PathBuf),
+    RefreshNow,
     Stop,
 }
 
@@ -27,6 +29,65 @@ pub(super) struct DiscoverySnapshot {
     pub hdc: Option<PathBuf>,
     pub adb_error: Option<String>,
     pub hdc_error: Option<String>,
+}
+
+pub(super) fn deduplicate_devices(raw: Vec<MirrorDevice>) -> Vec<MirrorDevice> {
+    let mut usb_devices = Vec::new();
+    let mut network_devices = Vec::new();
+    for dev in raw {
+        if dev.is_usb() {
+            usb_devices.push(dev);
+        } else {
+            network_devices.push(dev);
+        }
+    }
+
+    let mut usb_index: HashMap<(Platform, String), usize> = HashMap::new();
+    for (idx, dev) in usb_devices.iter().enumerate() {
+        if let Some(hw) = dev.hardware_id.as_ref().filter(|s| !s.is_empty()) {
+            usb_index.entry((dev.platform, hw.clone())).or_insert(idx);
+        }
+    }
+
+    let mut out = usb_devices;
+    for net in network_devices {
+        if let Some(hw) = net.hardware_id.as_ref().filter(|s| !s.is_empty()) {
+            if let Some(&idx) = usb_index.get(&(net.platform, hw.clone())) {
+                if net.can_mirror() && out[idx].paired_network_serial.is_none() {
+                    out[idx].paired_network_serial = Some(net.serial);
+                }
+                continue;
+            }
+        }
+        out.push(net);
+    }
+
+    out.sort_by(|a, b| {
+        device_sort_key(a).cmp(&device_sort_key(b))
+    });
+    out
+}
+
+fn device_sort_key(dev: &MirrorDevice) -> (u8, u8, String, String) {
+    let bucket = match (&dev.state, dev.is_usb(), dev.can_mirror()) {
+        (_, true, true) => 0,
+        (_, false, true) => 1,
+        (DeviceState::Unsupported, true, _) => 4,
+        (DeviceState::Unsupported, false, _) => 5,
+        (_, true, false) => 2,
+        (_, false, false) => 3,
+    };
+    let platform_rank = match dev.platform {
+        Platform::Android => 0,
+        Platform::Ios => 1,
+        Platform::Harmony => 2,
+    };
+    (
+        bucket,
+        platform_rank,
+        dev.name.to_ascii_lowercase(),
+        dev.serial.clone(),
+    )
 }
 
 pub(super) fn spawn_discovery_thread(
@@ -117,6 +178,8 @@ pub(super) fn spawn_discovery_thread(
                     }
                 }
 
+                let devices = deduplicate_devices(devices);
+
                 if worker_tx
                     .send(WorkerMsg::Discovery(DiscoverySnapshot {
                         devices,
@@ -142,7 +205,7 @@ pub(super) fn spawn_discovery_thread(
                         hdc = None;
                         last_hdc_probe = Instant::now() - MISSING_TOOL_BACKOFF;
                     }
-                    Err(RecvTimeoutError::Timeout) => {}
+                    Ok(DiscoveryCmd::RefreshNow) | Err(RecvTimeoutError::Timeout) => {}
                 }
                 while let Ok(cmd) = rx.try_recv() {
                     match cmd {
@@ -157,10 +220,109 @@ pub(super) fn spawn_discovery_thread(
                             hdc = None;
                             last_hdc_probe = Instant::now() - MISSING_TOOL_BACKOFF;
                         }
+                        DiscoveryCmd::RefreshNow => {}
                     }
                 }
             }
         })
         .expect("spawn devicit discovery thread");
     tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deduplicate_devices;
+    use crate::device::{DeviceState, MirrorDevice, Platform, Transport};
+
+    fn make_device(
+        platform: Platform,
+        serial: &str,
+        name: &str,
+        usb: bool,
+        hw: Option<&str>,
+        state: DeviceState,
+    ) -> MirrorDevice {
+        MirrorDevice {
+            platform,
+            serial: serial.into(),
+            name: name.into(),
+            detail: serial.into(),
+            state,
+            transport: if usb {
+                Transport::Usb
+            } else {
+                Transport::Network {
+                    endpoint: Some(serial.into()),
+                }
+            },
+            hardware_id: hw.map(str::to_string),
+            paired_network_serial: None,
+            reason: "可投屏".into(),
+        }
+    }
+
+    #[test]
+    fn deduplicates_same_hardware_id_preferring_usb_and_recording_network_serial() {
+        let raw = vec![
+            make_device(
+                Platform::Android,
+                "192.168.1.10:5555",
+                "Xiaomi 14 Pro",
+                false,
+                Some("2da16aee"),
+                DeviceState::Ready,
+            ),
+            make_device(
+                Platform::Android,
+                "2da16aee",
+                "Xiaomi 14 Pro",
+                true,
+                Some("2da16aee"),
+                DeviceState::Ready,
+            ),
+            make_device(
+                Platform::Harmony,
+                "192.168.1.20:5555",
+                "HUAWEI Mate 60",
+                false,
+                Some("7GK0226804002234"),
+                DeviceState::Ready,
+            ),
+        ];
+
+        let out = deduplicate_devices(raw);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].serial, "2da16aee");
+        assert!(out[0].is_usb());
+        assert_eq!(
+            out[0].paired_network_serial.as_deref(),
+            Some("192.168.1.10:5555")
+        );
+        assert_eq!(out[1].serial, "192.168.1.20:5555");
+        assert!(out[1].is_network());
+    }
+
+    #[test]
+    fn keeps_network_devices_without_matching_usb_or_without_hardware_id() {
+        let raw = vec![
+            make_device(
+                Platform::Android,
+                "192.168.1.11:5555",
+                "Pixel A",
+                false,
+                None,
+                DeviceState::Ready,
+            ),
+            make_device(
+                Platform::Android,
+                "192.168.1.12:5555",
+                "Pixel B",
+                false,
+                None,
+                DeviceState::Ready,
+            ),
+        ];
+        let out = deduplicate_devices(raw);
+        assert_eq!(out.len(), 2);
+    }
 }

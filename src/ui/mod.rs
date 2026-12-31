@@ -30,8 +30,10 @@ use crate::icons;
 use crate::input::InputEvent;
 use crate::keymap;
 use crate::overlay::SharedPointerState;
-use crate::prefs::{CURRENT_LAYOUT_VERSION, Prefs, QualityPreset};
-use crate::session::{self, CommandMsg, FrameMailbox, SessionHandle, UiEvent};
+use crate::prefs::{CURRENT_LAYOUT_VERSION, NetworkEndpoint, Prefs, QualityPreset};
+use crate::session::{
+    self, CommandMsg, FrameMailbox, NetworkActionKind, SessionHandle, UiEvent,
+};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::{
     self, FOOTER_HEIGHT, IME_DRAWER_HEIGHT, QUALITY_BAR_HEIGHT, RAIL_WIDTH, TITLEBAR_HEIGHT,
@@ -51,6 +53,7 @@ actions!(
         ToggleAutoUpdateCheck,
         PickAdb,
         PickHdc,
+        ToggleNetworkPanel,
         ToggleAlwaysOnTop,
         ToggleIme,
         FitAspect,
@@ -75,6 +78,7 @@ fn build_menus(auto_check: bool, always_on_top: bool) -> [Menu; 1] {
         MenuItem::separator(),
         MenuItem::action("选择 adb…", PickAdb),
         MenuItem::action("选择 hdc…", PickHdc),
+        MenuItem::action("连接网络设备…", ToggleNetworkPanel),
         MenuItem::separator(),
         MenuItem::action("窗口置顶", ToggleAlwaysOnTop).checked(always_on_top),
         MenuItem::action("贴合画面比例", FitAspect),
@@ -118,6 +122,7 @@ fn top_left_anchored_frame(
 pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-shift-n", ToggleNetworkPanel, None),
         KeyBinding::new("cmd-k", ToggleIme, None),
         KeyBinding::new("cmd-0", FitAspect, None),
         KeyBinding::new("cmd-shift-r", ToggleRecord, None),
@@ -259,15 +264,24 @@ struct ToastMsg {
     created: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NetworkPanelMode {
+    Connect,
+    Pair,
+}
+
 struct ConnectingUiState {
     name: String,
     platform: Platform,
+    #[allow(dead_code)]
+    is_network: bool,
     stage: String,
     started: Instant,
 }
 
 struct DevicePane {
     platform: Platform,
+    is_network: bool,
     device_name: String,
     input: Entity<TextInput>,
     surface_view: Entity<VideoSurfaceView>,
@@ -299,6 +313,7 @@ impl DevicePane {
     fn new(
         name: String,
         platform: Platform,
+        is_network: bool,
         pointer: SharedPointerState,
         mailbox: FrameMailbox,
         quality: QualityPreset,
@@ -319,6 +334,7 @@ impl DevicePane {
             cx.new(|_| VideoSurfaceView::new(surface_pointer, crosshair_enabled, surface_bounds));
         Self {
             platform,
+            is_network,
             device_name: name,
             input,
             surface_view,
@@ -436,6 +452,19 @@ struct DevicitApp {
     add_picker_open: bool,
     add_picker_bounds: Rc<Cell<Bounds<Pixels>>>,
     update_panel_bounds: Rc<Cell<Bounds<Pixels>>>,
+    network_history: Vec<NetworkEndpoint>,
+    network_panel_open: bool,
+    network_panel_bounds: Rc<Cell<Bounds<Pixels>>>,
+    network_platform: Platform,
+    network_mode: NetworkPanelMode,
+    network_addr_input: Entity<TextInput>,
+    network_pair_addr_input: Entity<TextInput>,
+    network_pair_code_input: Entity<TextInput>,
+    network_busy: bool,
+    network_busy_label: Option<String>,
+    network_feedback: Option<(bool, String)>,
+    switching_wireless: HashSet<String>,
+    pending_focus_network: bool,
     pending_focus_ime: Option<String>,
     pending_focus_video: Option<String>,
     pending_fit: bool,
@@ -445,6 +474,7 @@ struct DevicitApp {
     _bounds: Subscription,
     _activation: Subscription,
     _input_subs: HashMap<String, Subscription>,
+    _network_input_subs: Vec<Subscription>,
 }
 
 impl DevicitApp {
@@ -499,6 +529,45 @@ impl DevicitApp {
             }
         });
         let update_phase = updater.phase();
+        let network_history = prefs.network_history.clone();
+        let network_addr_input =
+            cx.new(|cx| TextInput::new_field(cx, "192.168.1.100:5555（可省略默认端口）"));
+        let network_pair_addr_input =
+            cx.new(|cx| TextInput::new_field(cx, "配对地址，如 192.168.1.100:37123"));
+        let network_pair_code_input =
+            cx.new(|cx| TextInput::new_field(cx, "6 位配对码"));
+        let sub_addr = cx.subscribe(&network_addr_input, |this, _, event: &TextInputEvent, cx| {
+            match event {
+                TextInputEvent::Submit(_) => this.submit_network_connect(cx),
+                TextInputEvent::Cancel => {
+                    this.network_panel_open = false;
+                    this.network_panel_bounds.set(Bounds::default());
+                    cx.notify();
+                }
+            }
+        });
+        let sub_pair_addr =
+            cx.subscribe(&network_pair_addr_input, |this, _, event: &TextInputEvent, cx| {
+                match event {
+                    TextInputEvent::Submit(_) => this.submit_android_pair(cx),
+                    TextInputEvent::Cancel => {
+                        this.network_panel_open = false;
+                        this.network_panel_bounds.set(Bounds::default());
+                        cx.notify();
+                    }
+                }
+            });
+        let sub_pair_code =
+            cx.subscribe(&network_pair_code_input, |this, _, event: &TextInputEvent, cx| {
+                match event {
+                    TextInputEvent::Submit(_) => this.submit_android_pair(cx),
+                    TextInputEvent::Cancel => {
+                        this.network_panel_open = false;
+                        this.network_panel_bounds.set(Bounds::default());
+                        cx.notify();
+                    }
+                }
+            });
         Self {
             session,
             updater,
@@ -528,6 +597,19 @@ impl DevicitApp {
             add_picker_open: false,
             add_picker_bounds: Rc::new(Cell::new(Bounds::default())),
             update_panel_bounds: Rc::new(Cell::new(Bounds::default())),
+            network_history,
+            network_panel_open: false,
+            network_panel_bounds: Rc::new(Cell::new(Bounds::default())),
+            network_platform: Platform::Android,
+            network_mode: NetworkPanelMode::Connect,
+            network_addr_input,
+            network_pair_addr_input,
+            network_pair_code_input,
+            network_busy: false,
+            network_busy_label: None,
+            network_feedback: None,
+            switching_wireless: HashSet::new(),
+            pending_focus_network: false,
             pending_focus_ime: None,
             pending_focus_video: None,
             pending_fit: false,
@@ -537,6 +619,7 @@ impl DevicitApp {
             _bounds: bounds,
             _activation: activation,
             _input_subs: HashMap::new(),
+            _network_input_subs: vec![sub_addr, sub_pair_addr, sub_pair_code],
         }
     }
 
@@ -634,12 +717,14 @@ impl DevicitApp {
         serial: String,
         name: String,
         platform: Platform,
+        is_network: bool,
         cx: &mut Context<Self>,
     ) {
         self.closing_serials.remove(&serial);
         if let Some(pane) = self.panes.get_mut(&serial) {
             pane.device_name = name;
             pane.platform = platform;
+            pane.is_network = is_network;
             pane.status = "已连接".into();
             if !self.visible_serials.iter().any(|s| s == &serial) {
                 self.visible_serials.push(serial.clone());
@@ -674,9 +759,10 @@ impl DevicitApp {
         let pane = DevicePane::new(
             name,
             platform,
+            is_network,
             self.session.pointer(&serial),
             self.session.mailbox(&serial),
-            self.prefs.quality_for(&serial),
+            self.prefs.quality_for_device(&serial, platform, is_network),
             input,
             cx.focus_handle(),
             self.prefs.crosshair_for(&serial),
@@ -804,6 +890,7 @@ impl DevicitApp {
                     if manual {
                         self.update_panel_open = true;
                         self.add_picker_open = false;
+                        self.network_panel_open = false;
                     }
                     dirty = true;
                 }
@@ -836,10 +923,55 @@ impl DevicitApp {
                         self.sync_hover_if_active(window, cx);
                     }
                 }
+                UiEvent::NetworkHistory(history) => {
+                    self.network_history = history;
+                }
+                UiEvent::NetworkActionResult {
+                    action,
+                    platform,
+                    address,
+                    ok,
+                    message,
+                } => {
+                    self.network_busy = false;
+                    self.network_busy_label = None;
+                    if action == NetworkActionKind::SwitchToWireless {
+                        self.switching_wireless.clear();
+                    }
+                    self.network_feedback = Some((ok, message.clone()));
+                    if ok {
+                        match action {
+                            NetworkActionKind::Connect => {
+                                self.network_addr_input.update(cx, |input, cx| input.clear(cx));
+                            }
+                            NetworkActionKind::Pair => {
+                                self.network_pair_code_input
+                                    .update(cx, |input, cx| input.clear(cx));
+                                if platform == Platform::Android {
+                                    if let Some(host_prefix) = address
+                                        .as_deref()
+                                        .and_then(|addr| addr.rsplit_once(':').map(|(h, _)| h))
+                                        .filter(|h| !h.is_empty())
+                                    {
+                                        let prefill = format!("{host_prefix}:");
+                                        self.network_addr_input
+                                            .update(cx, |input, cx| input.set_text(prefill, cx));
+                                    }
+                                    self.network_mode = NetworkPanelMode::Connect;
+                                    self.pending_focus_network = true;
+                                }
+                            }
+                            NetworkActionKind::Disconnect | NetworkActionKind::SwitchToWireless => {
+                            }
+                        }
+                    }
+                    self.show_toast(message, !ok);
+                }
                 UiEvent::Connecting {
                     serial,
                     name,
                     platform,
+                    is_network,
                     stage,
                 } => {
                     self.error.clear();
@@ -851,6 +983,7 @@ impl DevicitApp {
                     } else if let Some(entry) = self.connecting.get_mut(&serial) {
                         entry.name = name;
                         entry.platform = platform;
+                        entry.is_network = is_network;
                         entry.stage = stage;
                     } else {
                         self.connecting.insert(
@@ -858,6 +991,7 @@ impl DevicitApp {
                             ConnectingUiState {
                                 name,
                                 platform,
+                                is_network,
                                 stage,
                                 started: Instant::now(),
                             },
@@ -898,9 +1032,10 @@ impl DevicitApp {
                     name,
                     serial,
                     platform,
+                    is_network,
                 } => {
                     self.error.clear();
-                    self.ensure_pane(serial.clone(), name.clone(), platform, cx);
+                    self.ensure_pane(serial.clone(), name.clone(), platform, is_network, cx);
                     if self.pane_has_frame(&serial) {
                         self.connecting.remove(&serial);
                         self.status = "已连接".into();
@@ -913,6 +1048,7 @@ impl DevicitApp {
                         if let Some(entry) = self.connecting.get_mut(&serial) {
                             entry.name = name;
                             entry.platform = platform;
+                            entry.is_network = is_network;
                             entry.stage = waiting;
                         } else {
                             self.connecting.insert(
@@ -920,6 +1056,7 @@ impl DevicitApp {
                                 ConnectingUiState {
                                     name,
                                     platform,
+                                    is_network,
                                     stage: waiting,
                                     started: Instant::now(),
                                 },
@@ -1132,15 +1269,16 @@ impl DevicitApp {
 
     fn start_device(&mut self, serial: String, cx: &mut Context<Self>) {
         self.add_picker_open = false;
+        self.network_panel_open = false;
         if self.connecting.contains_key(&serial) || self.panes.contains_key(&serial) {
             return;
         }
-        let (name, platform) = self
+        let (name, platform, is_network) = self
             .devices
             .iter()
             .find(|d| d.serial == serial)
-            .map(|d| (d.name.clone(), d.platform))
-            .unwrap_or_else(|| (serial.clone(), Platform::Android));
+            .map(|d| (d.name.clone(), d.platform, d.is_network()))
+            .unwrap_or_else(|| (serial.clone(), Platform::Android, false));
         let stage = Self::default_connecting_stage(platform);
         self.error.clear();
         self.status = stage.clone();
@@ -1149,12 +1287,107 @@ impl DevicitApp {
             ConnectingUiState {
                 name,
                 platform,
+                is_network,
                 stage,
                 started: Instant::now(),
             },
         );
         self.fast_tick.store(true, Ordering::Relaxed);
         self.send(CommandMsg::Start(serial));
+        cx.notify();
+    }
+
+    fn toggle_network_panel(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.network_panel_open = !self.network_panel_open;
+        if self.network_panel_open {
+            self.add_picker_open = false;
+            self.update_panel_open = false;
+            self.network_feedback = None;
+            self.pending_focus_network = true;
+        } else {
+            self.network_panel_bounds.set(Bounds::default());
+            self.sync_hover_if_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn submit_network_connect(&mut self, cx: &mut Context<Self>) {
+        if self.network_busy {
+            return;
+        }
+        let address = self.network_addr_input.read(cx).text().trim().to_string();
+        if address.is_empty() {
+            self.network_feedback = Some((false, "请输入设备 IP 或 IP:端口".into()));
+            cx.notify();
+            return;
+        }
+        self.network_busy = true;
+        self.network_busy_label = Some("正在连接网络设备…".into());
+        self.network_feedback = None;
+        self.send(CommandMsg::ConnectNetwork {
+            platform: self.network_platform,
+            address,
+        });
+        cx.notify();
+    }
+
+    fn submit_android_pair(&mut self, cx: &mut Context<Self>) {
+        if self.network_busy {
+            return;
+        }
+        let address = self
+            .network_pair_addr_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let code = self
+            .network_pair_code_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if address.is_empty() || code.is_empty() {
+            self.network_feedback = Some((false, "请填写配对地址（IP:端口）与 6 位配对码".into()));
+            cx.notify();
+            return;
+        }
+        self.network_busy = true;
+        self.network_busy_label = Some("正在进行 Android 无线配对…".into());
+        self.network_feedback = None;
+        self.send(CommandMsg::PairAndroid { address, code });
+        cx.notify();
+    }
+
+    fn reconnect_network_endpoint(&mut self, platform: Platform, address: String, cx: &mut Context<Self>) {
+        if self.network_busy {
+            return;
+        }
+        self.network_busy = true;
+        self.network_busy_label = Some(format!("正在连接 {address}…"));
+        self.network_feedback = None;
+        self.send(CommandMsg::ConnectNetwork { platform, address });
+        cx.notify();
+    }
+
+    fn disconnect_network_endpoint(&mut self, platform: Platform, address: String, cx: &mut Context<Self>) {
+        self.network_feedback = None;
+        self.send(CommandMsg::DisconnectNetwork { platform, address });
+        cx.notify();
+    }
+
+    fn switch_usb_to_wireless(&mut self, platform: Platform, usb_serial: String, cx: &mut Context<Self>) {
+        if self.network_busy || self.switching_wireless.contains(&usb_serial) {
+            return;
+        }
+        self.switching_wireless.insert(usb_serial.clone());
+        self.network_busy = true;
+        self.network_busy_label = Some("正在开启无线调试通道…".into());
+        self.network_feedback = None;
+        self.send(CommandMsg::SwitchToWireless {
+            platform,
+            usb_serial,
+        });
         cx.notify();
     }
 
@@ -1457,6 +1690,11 @@ impl DevicitApp {
             || Self::point_in_open_panel(
                 self.update_panel_open,
                 self.update_panel_bounds.get(),
+                pos,
+            )
+            || Self::point_in_open_panel(
+                self.network_panel_open,
+                self.network_panel_bounds.get(),
                 pos,
             )
     }
@@ -1852,7 +2090,17 @@ impl Render for DevicitApp {
             self.pending_fit = false;
             self.fit_window_to_video(window, cx);
         }
-        if let Some(serial) = self.pending_focus_ime.clone() {
+        if self.pending_focus_network {
+            self.pending_focus_network = false;
+            let focus = if self.network_platform == Platform::Android
+                && self.network_mode == NetworkPanelMode::Pair
+            {
+                self.network_pair_addr_input.read(cx).focus_handle.clone()
+            } else {
+                self.network_addr_input.read(cx).focus_handle.clone()
+            };
+            window.focus(&focus, cx);
+        } else if let Some(serial) = self.pending_focus_ime.clone() {
             self.pending_focus_ime = None;
             if let Some(pane) = self.panes.get(&serial) {
                 let focus = pane.input.read(cx).focus_handle.clone();
@@ -1870,6 +2118,9 @@ impl Render for DevicitApp {
         }
         if !self.update_panel_open {
             self.update_panel_bounds.set(Bounds::default());
+        }
+        if !self.network_panel_open {
+            self.network_panel_bounds.set(Bounds::default());
         }
 
         if window.is_window_active() {
@@ -1947,6 +2198,9 @@ impl Render for DevicitApp {
             .on_action(cx.listener(|_this, _: &PickHdc, window, cx| {
                 Self::schedule_pick_hdc(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleNetworkPanel, window, cx| {
+                this.toggle_network_panel(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleAlwaysOnTop, window, cx| {
                 this.toggle_always_on_top(window, cx);
             }))
@@ -2020,6 +2274,7 @@ impl Render for DevicitApp {
             .when(self.layout_serials.is_empty(), |el| el.child(self.footer(cx)))
             .when(self.add_picker_open, |el| el.child(self.add_picker(cx)))
             .when(self.update_panel_open, |el| el.child(self.update_panel(cx)))
+            .when(self.network_panel_open, |el| el.child(self.network_panel(cx)))
     }
 }
 
@@ -2097,6 +2352,44 @@ impl DevicitApp {
             )
             .when_some(connecting_pill, |el, pill| el.child(pill))
             .when_some(update_pill, |el, pill| el.child(pill))
+            .child(
+                div()
+                    .id("titlebar-network")
+                    .w(px(24.))
+                    .h(px(24.))
+                    .flex_shrink_0()
+                    .rounded(px(6.))
+                    .border_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .when(self.network_panel_open, |el| {
+                        el.bg(theme::accent_soft())
+                            .border_color(theme::accent_border())
+                            .hover(|s| s.bg(rgba(0x3b82f636)))
+                    })
+                    .when(!self.network_panel_open, |el| {
+                        el.bg(theme::bg_surface())
+                            .border_color(rgba(0x00000000))
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .active(|s| s.bg(theme::bg_active()))
+                    })
+                    .tooltip(Tooltip::build("连接网络设备", Some("⌘⇧N")))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_network_panel(window, cx);
+                    }))
+                    .child(
+                        svg()
+                            .data(icons::WIFI)
+                            .size(px(13.))
+                            .text_color(if self.network_panel_open {
+                                theme::accent()
+                            } else {
+                                theme::text_secondary()
+                            }),
+                    ),
+            )
             .when(show_plus, |el| {
                 el.child(
                     div()
@@ -2115,6 +2408,7 @@ impl DevicitApp {
                             this.add_picker_open = !this.add_picker_open;
                             if this.add_picker_open {
                                 this.update_panel_open = false;
+                                this.network_panel_open = false;
                             }
                             cx.notify();
                         }))
@@ -2306,6 +2600,7 @@ impl DevicitApp {
                         this.update_panel_open = !this.update_panel_open;
                         if this.update_panel_open {
                             this.add_picker_open = false;
+                            this.network_panel_open = false;
                         }
                         cx.notify();
                     }))
@@ -2913,6 +3208,7 @@ impl DevicitApp {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| serial.to_string());
         let platform = pane.map(|p| p.platform).unwrap_or(Platform::Android);
+        let is_network = pane.map(|p| p.is_network).unwrap_or(false);
         let recording = pane.map(|p| p.recording).unwrap_or(false);
         let platform_icon = match platform {
             Platform::Android => icons::ANDROID,
@@ -2938,12 +3234,21 @@ impl DevicitApp {
             )
             .child(
                 div()
-                    .max_w(px(180.))
+                    .max_w(px(164.))
                     .truncate()
                     .text_size(px(11.5))
                     .text_color(theme::text_primary())
                     .child(name),
             )
+            .when(is_network, |el| {
+                el.child(
+                    svg()
+                        .data(icons::WIFI)
+                        .size(px(11.5))
+                        .flex_shrink_0()
+                        .text_color(theme::accent()),
+                )
+            })
     }
 
     fn workspace(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2989,6 +3294,7 @@ impl DevicitApp {
             )
             .children(devices.into_iter().map(|d| {
                 let serial = d.serial.clone();
+                let is_network = d.is_network();
                 div()
                     .id(SharedString::from(format!("add-{}", serial)))
                     .px(px(8.))
@@ -2996,6 +3302,10 @@ impl DevicitApp {
                     .rounded(px(7.))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::bg_hover()))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.start_device(serial.clone(), cx);
                         this.add_picker_bounds.set(Bounds::default());
@@ -3003,17 +3313,673 @@ impl DevicitApp {
                     }))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .truncate()
                             .text_size(px(12.))
                             .text_color(theme::text_primary())
                             .child(format!("{} · {}", d.platform.label(), d.name)),
                     )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(if is_network {
+                                theme::accent_soft()
+                            } else {
+                                theme::bg_surface()
+                            })
+                            .text_size(px(10.))
+                            .text_color(if is_network {
+                                theme::accent()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child(d.transport_badge()),
+                    )
             }));
 
         self.floating_panel(
             "add-picker",
-            260.,
+            272.,
             self.add_picker_bounds.clone(),
+            card,
+            cx,
+        )
+    }
+
+    fn network_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_android = self.network_platform == Platform::Android;
+        let is_pair_mode = is_android && self.network_mode == NetworkPanelMode::Pair;
+        let usb_switchable: Vec<MirrorDevice> = self
+            .devices
+            .iter()
+            .filter(|d| {
+                d.is_usb()
+                    && d.can_mirror()
+                    && matches!(d.platform, Platform::Android | Platform::Harmony)
+            })
+            .cloned()
+            .collect();
+
+        let platform_tabs = div()
+            .p(px(2.))
+            .rounded(px(7.))
+            .bg(theme::bg_track())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .children([Platform::Android, Platform::Harmony].into_iter().map(|plat| {
+                let active = self.network_platform == plat;
+                div()
+                    .id(SharedString::from(format!("net-plat-{}", plat.label())))
+                    .flex_1()
+                    .h(px(24.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.5))
+                    .border_1()
+                    .cursor_pointer()
+                    .when(active, |el| {
+                        el.bg(theme::bg_elevated())
+                            .border_color(theme::border_strong())
+                            .text_color(theme::text_primary())
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!active, |el| {
+                        el.border_color(rgba(0x00000000))
+                            .text_color(theme::text_secondary())
+                            .hover(|s| s.text_color(theme::text_primary()))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.network_platform = plat;
+                        if plat != Platform::Android {
+                            this.network_mode = NetworkPanelMode::Connect;
+                        }
+                        this.network_feedback = None;
+                        this.pending_focus_network = true;
+                        cx.notify();
+                    }))
+                    .child(plat.label())
+            }));
+
+        let mode_tabs = if is_android {
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(
+                        [
+                            (NetworkPanelMode::Connect, "IP 直连"),
+                            (NetworkPanelMode::Pair, "无线配对 (Android 11+)"),
+                        ]
+                        .into_iter()
+                        .map(|(mode, label)| {
+                            let active = self.network_mode == mode;
+                            div()
+                                .id(SharedString::from(format!("net-mode-{label}")))
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(5.))
+                                .text_size(px(11.))
+                                .cursor_pointer()
+                                .when(active, |el| {
+                                    el.bg(theme::accent_soft())
+                                        .text_color(theme::accent())
+                                        .font_weight(FontWeight::MEDIUM)
+                                })
+                                .when(!active, |el| {
+                                    el.bg(theme::bg_surface())
+                                        .text_color(theme::text_secondary())
+                                        .hover(|s| s.bg(theme::bg_hover()))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.network_mode = mode;
+                                    this.network_feedback = None;
+                                    this.pending_focus_network = true;
+                                    cx.notify();
+                                }))
+                                .child(label)
+                        }),
+                    ),
+            )
+        } else {
+            None
+        };
+
+        let form_body = if is_pair_mode {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .child(self.network_pair_addr_input.clone())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(self.network_pair_code_input.clone())
+                        .child(
+                            div()
+                                .id("net-pair-submit")
+                                .h(px(30.))
+                                .px(px(12.))
+                                .flex_shrink_0()
+                                .rounded(px(7.))
+                                .bg(theme::accent())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .when(self.network_busy, |el| el.opacity(0.5))
+                                .when(!self.network_busy, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|s| s.bg(theme::accent_hover()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_android_pair(cx);
+                                        }))
+                                })
+                                .child(if self.network_busy { "配对中…" } else { "配对" }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme::text_muted())
+                        .child("在手机「开发者选项 → 无线调试 → 使用配对码配对设备」查看地址与配对码"),
+                )
+                .into_any_element()
+        } else {
+            let hint = if is_android {
+                "输入手机局域网 IP:端口（如 192.168.1.10:5555，省略端口默认 5555）"
+            } else {
+                "在手机「开发者选项 → 无线调试」查看 IP:端口，省略端口默认 5555"
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(self.network_addr_input.clone())
+                        .child(
+                            div()
+                                .id("net-connect-submit")
+                                .h(px(30.))
+                                .px(px(12.))
+                                .flex_shrink_0()
+                                .rounded(px(7.))
+                                .bg(theme::accent())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .when(self.network_busy, |el| el.opacity(0.5))
+                                .when(!self.network_busy, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|s| s.bg(theme::accent_hover()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_network_connect(cx);
+                                        }))
+                                })
+                                .child(if self.network_busy { "连接中…" } else { "连接" }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme::text_muted())
+                        .child(hint),
+                )
+                .into_any_element()
+        };
+
+        let feedback_el = if let Some((ok, ref msg)) = self.network_feedback {
+            Some(
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .bg(if ok {
+                        theme::success_soft()
+                    } else {
+                        theme::danger_soft()
+                    })
+                    .text_size(px(11.))
+                    .text_color(if ok { theme::success() } else { theme::danger() })
+                    .child(msg.clone()),
+            )
+        } else if let Some(ref busy) = self.network_busy_label {
+            Some(
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .bg(theme::accent_soft())
+                    .text_size(px(11.))
+                    .text_color(theme::accent())
+                    .child(busy.clone()),
+            )
+        } else {
+            None
+        };
+
+        let usb_section = if !usb_switchable.is_empty() {
+            Some(
+                div()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_muted())
+                            .child("USB 一键切无线"),
+                    )
+                    .children(usb_switchable.into_iter().map(|d| {
+                        let serial = d.serial.clone();
+                        let platform = d.platform;
+                        let switching = self.switching_wireless.contains(&d.serial);
+                        let already_paired = d.paired_network_serial.is_some();
+                        div()
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(7.))
+                            .bg(theme::bg_surface())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(theme::text_primary())
+                                    .child(format!("{} · {}", d.platform.label(), d.name)),
+                            )
+                            .child(if already_paired {
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .bg(theme::success_soft())
+                                    .text_size(px(10.))
+                                    .text_color(theme::success())
+                                    .child("无线已就绪")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id(SharedString::from(format!("net-usb-sw-{serial}")))
+                                    .flex_shrink_0()
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(5.))
+                                    .bg(theme::bg_elevated())
+                                    .border_1()
+                                    .border_color(theme::border_strong())
+                                    .text_size(px(10.5))
+                                    .text_color(theme::text_primary())
+                                    .when(self.network_busy || switching, |el| el.opacity(0.5))
+                                    .when(!self.network_busy && !switching, |el| {
+                                        el.cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_hover()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.switch_usb_to_wireless(
+                                                    platform,
+                                                    serial.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                    })
+                                    .child(if switching { "开启中…" } else { "开启无线" })
+                                    .into_any_element()
+                            })
+                    })),
+            )
+        } else {
+            None
+        };
+
+        let history_section = if !self.network_history.is_empty() {
+            Some(
+                div()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_muted())
+                            .child("最近连接"),
+                    )
+                    .children(self.network_history.iter().take(6).cloned().map(|item| {
+                        let matched_device = self.devices.iter().find(|d| {
+                            d.platform == item.platform
+                                && (d.serial == item.address
+                                    || d.paired_network_serial.as_deref()
+                                        == Some(item.address.as_str()))
+                        });
+                        let is_paired_usb = matched_device
+                            .map(|d| d.serial != item.address)
+                            .unwrap_or(false);
+                        let is_ready_direct = matched_device
+                            .map(|d| d.serial == item.address && d.can_mirror())
+                            .unwrap_or(false);
+                        let is_attached = matched_device.is_some();
+                        let is_healthy = is_ready_direct || is_paired_usb;
+                        let is_unauthorized = matched_device
+                            .map(|d| {
+                                d.serial == item.address
+                                    && matches!(d.state, DeviceState::Unauthorized)
+                            })
+                            .unwrap_or(false);
+                        let is_stale_offline = is_attached && !is_healthy;
+                        let is_active = self.panes.contains_key(&item.address)
+                            || self.connecting.contains_key(&item.address);
+                        let dot_color = if is_healthy {
+                            theme::success()
+                        } else if is_unauthorized {
+                            theme::warning()
+                        } else {
+                            theme::text_muted()
+                        };
+                        let subtitle = if is_paired_usb {
+                            format!("{} · USB 优先", item.address)
+                        } else if let Some(dev) = matched_device.filter(|d| !d.can_mirror()) {
+                            format!("{} · {}", item.address, dev.badge())
+                        } else {
+                            item.address.clone()
+                        };
+                        let title = item
+                            .label
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(|label| format!("{} · {}", item.platform.label(), label))
+                            .unwrap_or_else(|| {
+                                format!("{} · {}", item.platform.label(), item.address)
+                            });
+                        let addr_mirror = item.address.clone();
+                        let addr_reconn = item.address.clone();
+                        let addr_disc = item.address.clone();
+                        let addr_del = item.address.clone();
+                        let plat = item.platform;
+                        div()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(7.))
+                            .bg(theme::bg_surface())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .child(
+                                                div()
+                                                    .w(px(6.))
+                                                    .h(px(6.))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(dot_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme::text_primary())
+                                                    .child(title),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(10.))
+                                            .text_color(if is_unauthorized {
+                                                theme::warning()
+                                            } else {
+                                                theme::text_muted()
+                                            })
+                                            .child(subtitle),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .when(is_ready_direct && !is_active, |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "net-hist-start-{}",
+                                                    addr_mirror
+                                                )))
+                                                .px(px(7.))
+                                                .py(px(3.))
+                                                .rounded(px(5.))
+                                                .bg(theme::accent_soft())
+                                                .text_size(px(10.5))
+                                                .text_color(theme::accent())
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgba(0x3b82f638)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.start_device(addr_mirror.clone(), cx);
+                                                }))
+                                                .child("投屏"),
+                                        )
+                                    })
+                                    .when(!is_healthy, |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "net-hist-reconn-{}",
+                                                    addr_reconn
+                                                )))
+                                                .px(px(7.))
+                                                .py(px(3.))
+                                                .rounded(px(5.))
+                                                .bg(theme::bg_elevated())
+                                                .border_1()
+                                                .border_color(theme::border_strong())
+                                                .text_size(px(10.5))
+                                                .text_color(theme::text_primary())
+                                                .when(self.network_busy, |el| el.opacity(0.5))
+                                                .when(!self.network_busy, |el| {
+                                                    el.cursor_pointer()
+                                                        .hover(|s| s.bg(theme::bg_hover()))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.reconnect_network_endpoint(
+                                                                    plat,
+                                                                    addr_reconn.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                })
+                                                .child("重连"),
+                                        )
+                                    })
+                                    .when(is_attached || is_stale_offline, |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "net-hist-disc-{}",
+                                                    addr_disc
+                                                )))
+                                                .px(px(6.))
+                                                .py(px(3.))
+                                                .rounded(px(5.))
+                                                .bg(theme::bg_elevated())
+                                                .text_size(px(10.5))
+                                                .text_color(theme::text_secondary())
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(theme::danger_soft())
+                                                        .text_color(theme::danger())
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.disconnect_network_endpoint(
+                                                        plat,
+                                                        addr_disc.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("断开"),
+                                        )
+                                    })
+                                    .when(!is_attached, |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "net-hist-del-{}",
+                                                    addr_del
+                                                )))
+                                                .w(px(20.))
+                                                .h(px(20.))
+                                                .rounded(px(5.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme::bg_hover()))
+                                                .tooltip(Tooltip::build("移除历史记录", None))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.send(CommandMsg::RemoveNetworkHistory {
+                                                        platform: plat,
+                                                        address: addr_del.clone(),
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    svg()
+                                                        .data(icons::CLOSE)
+                                                        .size(px(10.))
+                                                        .text_color(theme::text_muted()),
+                                                ),
+                                        )
+                                    }),
+                            )
+                    })),
+            )
+        } else {
+            None
+        };
+
+        let card = div()
+            .w_full()
+            .p(px(12.))
+            .rounded(px(10.))
+            .bg(theme::bg_elevated())
+            .border_1()
+            .border_color(theme::border_strong())
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap(px(9.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                svg()
+                                    .data(icons::WIFI)
+                                    .size(px(13.))
+                                    .text_color(theme::accent()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .child("连接网络设备"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("network-panel-close")
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.network_panel_open = false;
+                                this.network_panel_bounds.set(Bounds::default());
+                                this.sync_hover_if_active(window, cx);
+                                cx.notify();
+                            }))
+                            .child(
+                                svg()
+                                    .data(icons::CLOSE)
+                                    .size(px(11.))
+                                    .text_color(theme::text_muted()),
+                            ),
+                    ),
+            )
+            .child(platform_tabs)
+            .when_some(mode_tabs, |el, tabs| el.child(tabs))
+            .child(form_body)
+            .when_some(feedback_el, |el, fb| el.child(fb))
+            .when_some(usb_section, |el, sec| el.child(sec))
+            .when_some(history_section, |el, sec| el.child(sec))
+            .child(
+                div()
+                    .pt(px(4.))
+                    .text_size(px(10.))
+                    .text_color(theme::text_muted())
+                    .child("iOS 无线投屏将在下期支持（当前仅支持 USB）"),
+            );
+
+        self.floating_panel(
+            "network-panel",
+            316.,
+            self.network_panel_bounds.clone(),
             card,
             cx,
         )
@@ -3900,9 +4866,9 @@ impl DevicitApp {
         let subheading = if let Some((_, state)) = active_connecting {
             Self::format_connecting_stage(state)
         } else if has_devices {
-            "点击下方 USB 设备开始投屏".to_string()
+            "点击下方设备开始投屏，或通过右上角 Wi-Fi 图标连接网络设备".to_string()
         } else {
-            "Android 请开启 USB 调试；iPhone 请信任电脑并打开开发者模式；HarmonyOS 请开启 USB 调试并信任电脑".to_string()
+            "USB 直连即可自动识别；也可点击下方按钮连接局域网 Android / HarmonyOS 设备".to_string()
         };
 
         div()
@@ -4056,7 +5022,38 @@ impl DevicitApp {
                                 .gap(px(8.))
                                 .children(device_cards),
                         )
-                    }),
+                    })
+                    .child(
+                        div()
+                            .id("empty-connect-network")
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_default())
+                            .hover(|s| {
+                                s.bg(theme::bg_elevated())
+                                    .border_color(theme::border_strong())
+                            })
+                            .active(|s| s.bg(theme::bg_active()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(11.5))
+                            .text_color(theme::text_secondary())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_network_panel(window, cx);
+                            }))
+                            .child(
+                                svg()
+                                    .data(icons::WIFI)
+                                    .size(px(13.))
+                                    .text_color(theme::accent()),
+                            )
+                            .child("连接网络设备…"),
+                    ),
             )
     }
 
@@ -4068,14 +5065,31 @@ impl DevicitApp {
     ) -> gpui::AnyElement {
         let serial = d.serial.clone();
         let serial_cancel = d.serial.clone();
+        let serial_switch = d.serial.clone();
+        let platform = d.platform;
+        let is_network = d.is_network();
         let connecting_state = self.connecting.get(&d.serial);
         let is_connecting = connecting_state.is_some();
         let can = d.can_mirror() && !is_connecting;
+        let can_switch_wireless = d.is_usb()
+            && d.can_mirror()
+            && !is_connecting
+            && matches!(d.platform, Platform::Android | Platform::Harmony)
+            && d.paired_network_serial.is_none();
+        let is_switching = self.switching_wireless.contains(&d.serial);
+        let disconnect_addr = if !is_connecting {
+            d.disconnect_endpoint().map(str::to_string)
+        } else {
+            None
+        };
+        let reconnect_addr = if !is_connecting && matches!(d.state, DeviceState::Offline) {
+            d.disconnect_endpoint().map(str::to_string)
+        } else {
+            None
+        };
         let badge_text = if is_connecting { "连接中" } else { d.badge() };
         let (badge_bg, badge_fg) = if is_connecting {
             (theme::accent_soft(), theme::accent())
-        } else if !d.usb {
-            (theme::bg_elevated(), theme::text_muted())
         } else {
             match d.state {
                 DeviceState::Ready => (theme::success_soft(), theme::success()),
@@ -4089,7 +5103,11 @@ impl DevicitApp {
         let detail_text = if let Some(state) = connecting_state {
             Self::format_connecting_stage(state)
         } else if d.can_mirror() {
-            d.detail.clone()
+            if d.is_usb() && d.paired_network_serial.is_some() {
+                format!("{} · 无线已就绪", d.detail)
+            } else {
+                d.detail.clone()
+            }
         } else {
             d.reason.clone()
         };
@@ -4132,7 +5150,7 @@ impl DevicitApp {
                     .h(px(32.))
                     .flex_shrink_0()
                     .rounded(px(8.))
-                    .bg(if is_connecting {
+                    .bg(if is_connecting || is_network {
                         theme::accent_soft()
                     } else {
                         theme::bg_elevated()
@@ -4146,6 +5164,12 @@ impl DevicitApp {
                             .size(px(16.))
                             .text_color(theme::accent())
                             .with_transformation(Transformation::rotate(radians(spinner_angle)))
+                            .into_any_element()
+                    } else if is_network {
+                        svg()
+                            .data(icons::WIFI)
+                            .size(px(16.))
+                            .text_color(theme::accent())
                             .into_any_element()
                     } else {
                         svg()
@@ -4164,11 +5188,30 @@ impl DevicitApp {
                     .gap(px(2.))
                     .child(
                         div()
-                            .truncate()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::text_primary())
-                            .child(format!("{} · {}", d.platform.label(), d.name)),
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_primary())
+                                    .child(format!("{} · {}", d.platform.label(), d.name)),
+                            )
+                            .when(is_network, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(theme::accent_soft())
+                                        .text_size(px(9.5))
+                                        .text_color(theme::accent())
+                                        .child("Wi-Fi"),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -4193,6 +5236,93 @@ impl DevicitApp {
                     .text_color(badge_fg)
                     .child(badge_text),
             )
+            .when(can_switch_wireless, |el| {
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("card-sw-{}", serial_switch)))
+                        .w(px(22.))
+                        .h(px(22.))
+                        .flex_shrink_0()
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(is_switching, |el| el.opacity(0.5))
+                        .when(!is_switching, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_hover()))
+                                .active(|s| s.bg(theme::bg_active()))
+                                .tooltip(Tooltip::build("一键开启无线连接", None))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.switch_usb_to_wireless(
+                                        platform,
+                                        serial_switch.clone(),
+                                        cx,
+                                    );
+                                }))
+                        })
+                        .child(
+                            svg()
+                                .data(icons::WIFI)
+                                .size(px(12.))
+                                .text_color(theme::text_secondary()),
+                        ),
+                )
+            })
+            .when_some(reconnect_addr, |el, endpoint| {
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("card-reconn-{}", endpoint)))
+                        .px(px(7.))
+                        .py(px(3.))
+                        .flex_shrink_0()
+                        .rounded(px(5.))
+                        .bg(theme::accent_soft())
+                        .text_size(px(10.5))
+                        .text_color(theme::accent())
+                        .when(self.network_busy, |el| el.opacity(0.5))
+                        .when(!self.network_busy, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(rgba(0x3b82f638)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.reconnect_network_endpoint(
+                                        platform,
+                                        endpoint.clone(),
+                                        cx,
+                                    );
+                                }))
+                        })
+                        .child("重连"),
+                )
+            })
+            .when_some(disconnect_addr, |el, endpoint| {
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("card-disc-{}", endpoint)))
+                        .w(px(22.))
+                        .h(px(22.))
+                        .flex_shrink_0()
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::danger_soft()))
+                        .tooltip(Tooltip::build("断开网络设备", None))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.disconnect_network_endpoint(platform, endpoint.clone(), cx);
+                        }))
+                        .child(
+                            svg()
+                                .data(icons::UNLINK)
+                                .size(px(11.5))
+                                .text_color(theme::text_secondary()),
+                        ),
+                )
+            })
             .when(is_connecting, |el| {
                 el.child(
                     div()
@@ -4496,6 +5626,7 @@ mod tests {
         let fresh = ConnectingUiState {
             name: "iPhone".into(),
             platform: Platform::Ios,
+            is_network: false,
             stage: "正在连接 iPhone…".into(),
             started: Instant::now(),
         };
@@ -4504,6 +5635,7 @@ mod tests {
         let slow = ConnectingUiState {
             name: "iPhone".into(),
             platform: Platform::Ios,
+            is_network: false,
             stage: "正在挂载开发者镜像（首次较慢）…".into(),
             started: Instant::now() - Duration::from_secs(4),
         };

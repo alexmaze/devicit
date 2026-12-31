@@ -11,7 +11,7 @@ use idevice::{IdeviceService, provider::UsbmuxdProvider};
 use parking_lot::Mutex;
 use tokio::runtime::Runtime;
 
-use crate::device::{DeviceState, MirrorDevice, Platform};
+use crate::device::{DeviceState, MirrorDevice, Platform, Transport};
 
 fn device_cache() -> &'static Mutex<HashMap<String, MirrorDevice>> {
     static CACHE: OnceLock<Mutex<HashMap<String, MirrorDevice>>> = OnceLock::new();
@@ -53,9 +53,26 @@ async fn list_devices_async() -> Result<Vec<MirrorDevice>> {
     let present: HashSet<String> = devices.iter().map(|d| d.udid.clone()).collect();
     device_cache().lock().retain(|udid, _| present.contains(udid));
 
+    let usb_udids: HashSet<String> = devices
+        .iter()
+        .filter(|d| matches!(d.connection_type, Connection::Usb))
+        .map(|d| d.udid.clone())
+        .collect();
+
+    let mut seen_udids = HashSet::new();
     let mut out = Vec::with_capacity(devices.len());
     for device in devices {
         let usb = matches!(device.connection_type, Connection::Usb);
+        if !usb && usb_udids.contains(&device.udid) {
+            continue;
+        }
+        if !seen_udids.insert(device.udid.clone()) {
+            continue;
+        }
+        let endpoint = match &device.connection_type {
+            Connection::Network(ip) => Some(ip.to_string()),
+            _ => None,
+        };
         if usb {
             if let Some(cached) = device_cache().lock().get(&device.udid).cloned() {
                 if matches!(cached.state, DeviceState::Ready | DeviceState::Unsupported) {
@@ -66,7 +83,7 @@ async fn list_devices_async() -> Result<Vec<MirrorDevice>> {
         }
         let info = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            inspect_device(&device.udid, usb),
+            inspect_device(&device.udid, usb, endpoint.clone()),
         )
         .await
         .unwrap_or_else(|_| MirrorDevice {
@@ -75,7 +92,13 @@ async fn list_devices_async() -> Result<Vec<MirrorDevice>> {
             name: "iPhone".into(),
             detail: device.udid.clone(),
             state: DeviceState::Offline,
-            usb,
+            transport: if usb {
+                Transport::Usb
+            } else {
+                Transport::Network { endpoint }
+            },
+            hardware_id: Some(device.udid.clone()),
+            paired_network_serial: None,
             reason: "读取 iPhone 信息超时，请解锁后重试".into(),
         });
         if usb && matches!(info.state, DeviceState::Ready | DeviceState::Unsupported) {
@@ -86,16 +109,22 @@ async fn list_devices_async() -> Result<Vec<MirrorDevice>> {
     Ok(out)
 }
 
-async fn inspect_device(udid: &str, usb: bool) -> MirrorDevice {
+async fn inspect_device(udid: &str, usb: bool, endpoint: Option<String>) -> MirrorDevice {
     if !usb {
+        let detail = endpoint
+            .as_ref()
+            .map(|ip| format!("{ip} · {udid}"))
+            .unwrap_or_else(|| udid.to_string());
         return MirrorDevice {
             platform: Platform::Ios,
             serial: udid.to_string(),
             name: "iOS 设备".into(),
-            detail: udid.to_string(),
+            detail,
             state: DeviceState::Unsupported,
-            usb: false,
-            reason: "第一期不支持无线投屏".into(),
+            transport: Transport::Network { endpoint },
+            hardware_id: Some(udid.to_string()),
+            paired_network_serial: None,
+            reason: "iOS 无线投屏将在下期支持".into(),
         };
     }
     match read_device_info(udid).await {
@@ -118,7 +147,9 @@ async fn inspect_device(udid: &str, usb: bool) -> MirrorDevice {
                 } else {
                     DeviceState::Offline
                 },
-                usb: true,
+                transport: Transport::Usb,
+                hardware_id: Some(udid.to_string()),
+                paired_network_serial: None,
                 reason: if unauthorized {
                     "请在 iPhone 上信任此电脑".into()
                 } else {
@@ -194,7 +225,9 @@ async fn read_device_info(udid: &str) -> Result<MirrorDevice> {
             format!("{product} · iOS {version}")
         },
         state,
-        usb: true,
+        transport: Transport::Usb,
+        hardware_id: Some(udid.to_string()),
+        paired_network_serial: None,
         reason,
     })
 }
@@ -217,7 +250,7 @@ pub async fn usb_provider(udid: &str) -> Result<UsbmuxdProvider> {
         .await
         .map_err(|err| anyhow!("找不到 iOS 设备 {udid}: {err}"))?;
     if !matches!(device.connection_type, Connection::Usb) {
-        bail!("第一期不支持无线投屏");
+        bail!("iOS 无线投屏将在下期支持");
     }
     Ok(device.to_provider(UsbmuxdAddr::default(), "devicit"))
 }

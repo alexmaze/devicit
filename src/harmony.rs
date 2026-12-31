@@ -2,10 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::Mutex;
 
+use crate::adb::parse_ipv4_from_ip_output;
 use crate::device::MirrorDevice;
 use crate::hdc::{self, HdcTarget};
 use crate::paths::{ensure_dir, harmony_asset_dir};
@@ -13,7 +16,7 @@ use crate::prefs::{Prefs, QualityPreset};
 
 #[derive(Default)]
 struct HarmonyDeviceCache {
-    info: HashMap<String, (String, String)>,
+    info: HashMap<String, (String, String, Option<String>)>,
     uitest_version: HashMap<String, String>,
     arch: HashMap<String, String>,
     cloud: HashMap<String, bool>,
@@ -171,7 +174,7 @@ pub fn list_devices(hdc: &Path) -> Result<Vec<MirrorDevice>> {
     let targets = hdc::list_targets(hdc)?;
     let present: HashSet<&str> = targets
         .iter()
-        .filter(|t| t.usb && matches!(t.state, hdc::TargetState::Connected))
+        .filter(|t| matches!(t.state, hdc::TargetState::Connected))
         .map(|t| t.serial.as_str())
         .collect();
     {
@@ -197,35 +200,63 @@ pub fn list_devices(hdc: &Path) -> Result<Vec<MirrorDevice>> {
 }
 
 fn inspect_target(hdc: &Path, target: &HdcTarget) -> MirrorDevice {
-    if !target.usb {
-        return MirrorDevice::from_hdc(
-            target,
-            "HarmonyOS 设备".into(),
-            target.serial.clone(),
-        );
-    }
     if !matches!(target.state, hdc::TargetState::Connected) {
-        return MirrorDevice::from_hdc(target, "HarmonyOS 设备".into(), target.serial.clone());
+        return MirrorDevice::from_hdc(target, "HarmonyOS 设备".into(), target.serial.clone(), None);
     }
-    if let Some((name, detail)) = device_cache().lock().info.get(&target.serial).cloned() {
-        return MirrorDevice::from_hdc(target, name, detail);
+    if let Some((name, detail, hw_id)) = device_cache().lock().info.get(&target.serial).cloned() {
+        return MirrorDevice::from_hdc(target, name, detail, hw_id);
     }
     let model = hdc::param(hdc, &target.serial, "const.product.model").ok();
     let name = hdc::param(hdc, &target.serial, "const.product.name")
         .ok()
         .or_else(|| model.clone())
         .unwrap_or_else(|| "HarmonyOS 设备".into());
+    let hardware_id = if target.usb {
+        Some(target.serial.clone())
+    } else {
+        hdc::param(hdc, &target.serial, "ohos.boot.sn").ok()
+    };
     let detail = match &model {
         Some(model) => format!("{model} · {}", target.serial),
         None => target.serial.clone(),
     };
-    if name != "HarmonyOS 设备" || model.is_some() {
-        device_cache()
-            .lock()
-            .info
-            .insert(target.serial.clone(), (name.clone(), detail.clone()));
+    if name != "HarmonyOS 设备" || model.is_some() || hardware_id.is_some() {
+        device_cache().lock().info.insert(
+            target.serial.clone(),
+            (name.clone(), detail.clone(), hardware_id.clone()),
+        );
     }
-    MirrorDevice::from_hdc(target, name, detail)
+    MirrorDevice::from_hdc(target, name, detail, hardware_id)
+}
+
+pub fn device_wifi_ip(hdc: &Path, serial: &str) -> Result<String> {
+    let out = hdc::shell_timeout(
+        hdc,
+        serial,
+        "ifconfig wlan0 2>/dev/null; ip -4 addr show wlan0 2>/dev/null; ip -4 addr show 2>/dev/null",
+        Duration::from_secs(5),
+    )?;
+    parse_ipv4_from_ip_output(&out)
+        .ok_or_else(|| anyhow!("无法获取 HarmonyOS 设备 Wi-Fi IP，请确认设备已连接到同一局域网"))
+}
+
+pub fn switch_to_tcp(hdc: &Path, usb_serial: &str, port: u16) -> Result<String> {
+    let ip = device_wifi_ip(hdc, usb_serial)?;
+    if let Err(err) = hdc::tmode_port(hdc, usb_serial, port) {
+        bail!(
+            "当前 HarmonyOS 设备不支持通过 USB 切换无线端口（{err}），请在手机「设置 → 系统 → 开发者选项 → 无线调试」中开启后手动输入 IP:端口连接"
+        );
+    }
+    let endpoint = format!("{ip}:{port}");
+    let mut last_err = anyhow!("连接 {endpoint} 失败");
+    for attempt in 0..6 {
+        thread::sleep(Duration::from_millis(if attempt == 0 { 700 } else { 500 }));
+        match hdc::tconn(hdc, &endpoint) {
+            Ok(connected) => return Ok(connected),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
 }
 
 #[allow(dead_code)]
@@ -443,7 +474,7 @@ pub fn is_cloud_device(hdc: &Path, serial: &str) -> bool {
     cloud
 }
 
-pub fn push_agent(hdc: &Path, serial: &str, version: &str) -> Result<()> {
+pub fn push_agent(hdc: &Path, serial: &str, version: &str, is_network: bool) -> Result<()> {
     extract_assets()?;
     let arch = device_arch(hdc, serial);
     let name = agent_name(version, &arch);
@@ -454,7 +485,7 @@ pub fn push_agent(hdc: &Path, serial: &str, version: &str) -> Result<()> {
     if !local.is_file() {
         bail!("缺少 uitest agent: {name}");
     }
-    hdc::file_send(hdc, serial, &local, REMOTE_AGENT)?;
+    hdc::file_send(hdc, serial, &local, REMOTE_AGENT, is_network)?;
     device_cache()
         .lock()
         .pushed_agent
@@ -462,7 +493,7 @@ pub fn push_agent(hdc: &Path, serial: &str, version: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn push_server(hdc: &Path, serial: &str, name: &'static str) -> Result<()> {
+pub fn push_server(hdc: &Path, serial: &str, name: &'static str, is_network: bool) -> Result<()> {
     extract_assets()?;
     let actual_name = if is_cloud_device(hdc, serial) {
         "libscrcpy_server_emulator.z.so"
@@ -476,7 +507,7 @@ pub fn push_server(hdc: &Path, serial: &str, name: &'static str) -> Result<()> {
     if !local.is_file() {
         bail!("缺少投屏组件: {actual_name}");
     }
-    hdc::file_send(hdc, serial, &local, REMOTE_SERVER)?;
+    hdc::file_send(hdc, serial, &local, REMOTE_SERVER, is_network)?;
     device_cache()
         .lock()
         .pushed_server

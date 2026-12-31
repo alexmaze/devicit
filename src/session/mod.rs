@@ -27,23 +27,40 @@ use crate::ios;
 use crate::ios_stream::{IosEvent, IosSession};
 use crate::overlay::SharedPointerState;
 use crate::paths::{ensure_dir, server_bytes, server_cache_path, support_dir};
-use crate::prefs::{Prefs, QualityPreset};
+use crate::prefs::{NetworkEndpoint, Prefs, QualityPreset};
 
-use self::android::{AndroidSession, connect_android_once};
-use self::discovery::{DiscoveryCmd, DiscoverySnapshot, spawn_discovery_thread};
+use self::android::{AndroidSession, connect_android_once, remove_tunnel};
+use self::discovery::{DiscoveryCmd, DiscoverySnapshot, deduplicate_devices, spawn_discovery_thread};
 use self::record::{
     PassthroughSeed, RecordHandle, RecordTap, spawn_composited_recorder,
     spawn_passthrough_recorder,
 };
 use self::telemetry::FrameTelemetry;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkActionKind {
+    Connect,
+    Pair,
+    Disconnect,
+    SwitchToWireless,
+}
+
 #[derive(Clone)]
 pub enum UiEvent {
     Devices(Vec<MirrorDevice>),
+    NetworkHistory(Vec<NetworkEndpoint>),
+    NetworkActionResult {
+        action: NetworkActionKind,
+        platform: Platform,
+        address: Option<String>,
+        ok: bool,
+        message: String,
+    },
     Connecting {
         serial: String,
         name: String,
         platform: Platform,
+        is_network: bool,
         stage: String,
     },
     Status {
@@ -59,6 +76,7 @@ pub enum UiEvent {
         name: String,
         serial: String,
         platform: Platform,
+        is_network: bool,
     },
     Disconnected {
         serial: String,
@@ -99,6 +117,11 @@ pub enum CommandMsg {
     PickHdc(PathBuf),
     SetStayAwake { serial: String, enabled: bool },
     SetDisplayPower { serial: String, on: bool },
+    ConnectNetwork { platform: Platform, address: String },
+    DisconnectNetwork { platform: Platform, address: String },
+    PairAndroid { address: String, code: String },
+    SwitchToWireless { platform: Platform, usb_serial: String },
+    RemoveNetworkHistory { platform: Platform, address: String },
     Shutdown,
 }
 
@@ -114,6 +137,15 @@ enum WorkerMsg {
         generation: u64,
         quality_switch: bool,
         result: Result<ConnectedSession, String>,
+    },
+    NetworkActionFinished {
+        action: NetworkActionKind,
+        platform: Platform,
+        address: Option<String>,
+        label: Option<String>,
+        adb: Option<PathBuf>,
+        hdc: Option<PathBuf>,
+        result: Result<String, String>,
     },
 }
 
@@ -306,6 +338,7 @@ struct Worker {
     last_adb_error: Option<String>,
     last_hdc_error: Option<String>,
     replay_display_off: HashSet<String>,
+    missing_poll_counts: HashMap<String, u8>,
 }
 
 enum LiveSession {
@@ -317,6 +350,7 @@ enum LiveSession {
 struct IosLiveSession {
     serial: String,
     name: String,
+    is_network: bool,
     quality: QualityPreset,
     inner: IosSession,
     record_tap: Arc<Mutex<Option<RecordTap>>>,
@@ -326,6 +360,7 @@ struct IosLiveSession {
 struct HarmonyLiveSession {
     serial: String,
     name: String,
+    is_network: bool,
     quality: QualityPreset,
     inner: HarmonySession,
     video_thread: Option<JoinHandle<()>>,
@@ -348,6 +383,14 @@ impl LiveSession {
             Self::Android(s) => &s.name,
             Self::Ios(s) => &s.name,
             Self::Harmony(s) => &s.name,
+        }
+    }
+
+    fn is_network(&self) -> bool {
+        match self {
+            Self::Android(s) => s.is_network,
+            Self::Ios(s) => s.is_network,
+            Self::Harmony(s) => s.is_network,
         }
     }
 
@@ -467,6 +510,7 @@ impl Worker {
             last_adb_error: None,
             last_hdc_error: None,
             replay_display_off: HashSet::new(),
+            missing_poll_counts: HashMap::new(),
         }
     }
 
@@ -517,6 +561,7 @@ impl Worker {
 
     fn run(&mut self) {
         self.restore_stay_awake_if_needed();
+        self.emit(UiEvent::NetworkHistory(self.prefs.network_history.clone()));
         loop {
             let msg = if self.any_recording() {
                 match self.worker_rx.recv_timeout(Duration::from_millis(200)) {
@@ -579,6 +624,17 @@ impl Worker {
                 result,
             } => {
                 self.handle_connect_finished(serial, generation, quality_switch, result);
+            }
+            WorkerMsg::NetworkActionFinished {
+                action,
+                platform,
+                address,
+                label,
+                adb,
+                hdc,
+                result,
+            } => {
+                self.handle_network_action_finished(action, platform, address, label, adb, hdc, result);
             }
         }
         true
@@ -664,8 +720,294 @@ impl Worker {
             }
             CommandMsg::SetStayAwake { serial, enabled } => self.set_stay_awake(&serial, enabled),
             CommandMsg::SetDisplayPower { serial, on } => self.set_display_power(&serial, on),
+            CommandMsg::ConnectNetwork { platform, address } => {
+                self.spawn_connect_network(platform, address);
+            }
+            CommandMsg::DisconnectNetwork { platform, address } => {
+                self.spawn_disconnect_network(platform, address);
+            }
+            CommandMsg::PairAndroid { address, code } => {
+                self.spawn_pair_android(address, code);
+            }
+            CommandMsg::SwitchToWireless {
+                platform,
+                usb_serial,
+            } => {
+                self.spawn_switch_to_wireless(platform, usb_serial);
+            }
+            CommandMsg::RemoveNetworkHistory { platform, address } => {
+                self.prefs = Prefs::load();
+                if self.prefs.remove_network_history(platform, &address) {
+                    let _ = self.prefs.save_network_history();
+                    self.emit(UiEvent::NetworkHistory(self.prefs.network_history.clone()));
+                }
+            }
             CommandMsg::Shutdown => {}
         }
+    }
+
+    fn spawn_connect_network(&mut self, platform: Platform, address: String) {
+        let adb = self.adb.clone();
+        let hdc = self.hdc.clone();
+        let prefs = Prefs::load();
+        let worker_tx = self.worker_tx.clone();
+        thread::Builder::new()
+            .name("devicit-net-connect".into())
+            .spawn(move || {
+                let (used_adb, used_hdc, resolved_addr, result) = match platform {
+                    Platform::Android => match adb.or_else(|| adb::find_adb(&prefs).ok()) {
+                        Some(path) => match adb::connect(&path, &address) {
+                            Ok(endpoint) => (
+                                Some(path),
+                                None,
+                                Some(endpoint.clone()),
+                                Ok(format!("已连接 Android 网络设备 {endpoint}")),
+                            ),
+                            Err(err) => (Some(path), None, None, Err(err.to_string())),
+                        },
+                        None => (
+                            None,
+                            None,
+                            None,
+                            Err("找不到 adb，请先安装或手动选择 adb 路径".into()),
+                        ),
+                    },
+                    Platform::Harmony => match hdc.or_else(|| hdc::find_hdc(&prefs).ok()) {
+                        Some(path) => match hdc::tconn(&path, &address) {
+                            Ok(endpoint) => (
+                                None,
+                                Some(path),
+                                Some(endpoint.clone()),
+                                Ok(format!("已连接 HarmonyOS 网络设备 {endpoint}")),
+                            ),
+                            Err(err) => (None, Some(path), None, Err(err.to_string())),
+                        },
+                        None => (
+                            None,
+                            None,
+                            None,
+                            Err("找不到 hdc，请先安装或手动选择 hdc 路径".into()),
+                        ),
+                    },
+                    Platform::Ios => (None, None, None, Err("iOS 无线投屏将在下期支持".into())),
+                };
+                let _ = worker_tx.send(WorkerMsg::NetworkActionFinished {
+                    action: NetworkActionKind::Connect,
+                    platform,
+                    address: resolved_addr,
+                    label: None,
+                    adb: used_adb,
+                    hdc: used_hdc,
+                    result,
+                });
+            })
+            .ok();
+    }
+
+    fn spawn_pair_android(&mut self, address: String, code: String) {
+        let adb = self.adb.clone();
+        let prefs = Prefs::load();
+        let worker_tx = self.worker_tx.clone();
+        thread::Builder::new()
+            .name("devicit-net-pair".into())
+            .spawn(move || {
+                let (used_adb, result) = match adb.or_else(|| adb::find_adb(&prefs).ok()) {
+                    Some(path) => match adb::pair(&path, &address, &code) {
+                        Ok(_) => (
+                            Some(path),
+                            Ok("无线配对成功，可在下方列表点击设备或输入调试端口连接".into()),
+                        ),
+                        Err(err) => (Some(path), Err(err.to_string())),
+                    },
+                    None => (
+                        None,
+                        Err("找不到 adb，请先安装或手动选择 adb 路径".into()),
+                    ),
+                };
+                let _ = worker_tx.send(WorkerMsg::NetworkActionFinished {
+                    action: NetworkActionKind::Pair,
+                    platform: Platform::Android,
+                    address: Some(address),
+                    label: None,
+                    adb: used_adb,
+                    hdc: None,
+                    result,
+                });
+            })
+            .ok();
+    }
+
+    fn spawn_disconnect_network(&mut self, platform: Platform, address: String) {
+        self.want_serials.remove(&address);
+        if self.connecting.contains_key(&address) {
+            self.cancel_connecting(&address, "已断开网络设备");
+        }
+        if self.sessions.contains_key(&address) {
+            self.stop_session(&address, "已断开网络设备");
+        }
+        let adb = self.adb.clone();
+        let hdc = self.hdc.clone();
+        let prefs = Prefs::load();
+        let worker_tx = self.worker_tx.clone();
+        let addr_owned = address.clone();
+        thread::Builder::new()
+            .name("devicit-net-disconnect".into())
+            .spawn(move || {
+                let (used_adb, used_hdc, result) = match platform {
+                    Platform::Android => match adb.or_else(|| adb::find_adb(&prefs).ok()) {
+                        Some(path) => match adb::disconnect(&path, &addr_owned) {
+                            Ok(()) => (Some(path), None, Ok(format!("已断开 {addr_owned}"))),
+                            Err(err) => (Some(path), None, Err(err.to_string())),
+                        },
+                        None => (None, None, Err("找不到 adb".into())),
+                    },
+                    Platform::Harmony => match hdc.or_else(|| hdc::find_hdc(&prefs).ok()) {
+                        Some(path) => match hdc::tconn_remove(&path, &addr_owned) {
+                            Ok(()) => (None, Some(path), Ok(format!("已断开 {addr_owned}"))),
+                            Err(err) => (None, Some(path), Err(err.to_string())),
+                        },
+                        None => (None, None, Err("找不到 hdc".into())),
+                    },
+                    Platform::Ios => (None, None, Err("iOS 无线投屏将在下期支持".into())),
+                };
+                let _ = worker_tx.send(WorkerMsg::NetworkActionFinished {
+                    action: NetworkActionKind::Disconnect,
+                    platform,
+                    address: Some(addr_owned),
+                    label: None,
+                    adb: used_adb,
+                    hdc: used_hdc,
+                    result,
+                });
+            })
+            .ok();
+    }
+
+    fn spawn_switch_to_wireless(&mut self, platform: Platform, usb_serial: String) {
+        let label = self
+            .latest_devices
+            .iter()
+            .find(|d| d.serial == usb_serial)
+            .map(|d| d.name.clone());
+        let adb = self.adb.clone();
+        let hdc = self.hdc.clone();
+        let prefs = Prefs::load();
+        let worker_tx = self.worker_tx.clone();
+        thread::Builder::new()
+            .name("devicit-net-switch".into())
+            .spawn(move || {
+                let (used_adb, used_hdc, resolved_addr, result) = match platform {
+                    Platform::Android => match adb.or_else(|| adb::find_adb(&prefs).ok()) {
+                        Some(path) => {
+                            match adb::switch_to_tcpip(&path, &usb_serial, adb::DEFAULT_ADB_PORT) {
+                                Ok(endpoint) => (
+                                    Some(path),
+                                    None,
+                                    Some(endpoint.clone()),
+                                    Ok(format!("无线通道 {endpoint} 已就绪，拔掉 USB 后即可无线投屏")),
+                                ),
+                                Err(err) => (Some(path), None, None, Err(err.to_string())),
+                            }
+                        }
+                        None => (None, None, None, Err("找不到 adb".into())),
+                    },
+                    Platform::Harmony => match hdc.or_else(|| hdc::find_hdc(&prefs).ok()) {
+                        Some(path) => {
+                            match harmony::switch_to_tcp(&path, &usb_serial, hdc::DEFAULT_HDC_PORT) {
+                                Ok(endpoint) => (
+                                    None,
+                                    Some(path),
+                                    Some(endpoint.clone()),
+                                    Ok(format!("无线通道 {endpoint} 已就绪，拔掉 USB 后即可无线投屏")),
+                                ),
+                                Err(err) => (None, Some(path), None, Err(err.to_string())),
+                            }
+                        }
+                        None => (None, None, None, Err("找不到 hdc".into())),
+                    },
+                    Platform::Ios => (None, None, None, Err("iOS 无线投屏将在下期支持".into())),
+                };
+                let _ = worker_tx.send(WorkerMsg::NetworkActionFinished {
+                    action: NetworkActionKind::SwitchToWireless,
+                    platform,
+                    address: resolved_addr,
+                    label,
+                    adb: used_adb,
+                    hdc: used_hdc,
+                    result,
+                });
+            })
+            .ok();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_network_action_finished(
+        &mut self,
+        action: NetworkActionKind,
+        platform: Platform,
+        address: Option<String>,
+        label: Option<String>,
+        adb: Option<PathBuf>,
+        hdc: Option<PathBuf>,
+        result: Result<String, String>,
+    ) {
+        if let Some(path) = adb {
+            self.adb = Some(path);
+        }
+        if let Some(path) = hdc {
+            self.hdc = Some(path);
+        }
+        let _ = self.discovery_tx.send(DiscoveryCmd::RefreshNow);
+
+        match result {
+            Ok(message) => {
+                if matches!(
+                    action,
+                    NetworkActionKind::Connect | NetworkActionKind::SwitchToWireless
+                ) {
+                    if let Some(ref endpoint) = address {
+                        self.record_network_history(platform, endpoint, label);
+                    }
+                }
+                self.emit(UiEvent::NetworkActionResult {
+                    action,
+                    platform,
+                    address,
+                    ok: true,
+                    message,
+                });
+            }
+            Err(message) => {
+                self.emit(UiEvent::NetworkActionResult {
+                    action,
+                    platform,
+                    address,
+                    ok: false,
+                    message,
+                });
+            }
+        }
+    }
+
+    fn record_network_history(
+        &mut self,
+        platform: Platform,
+        address: &str,
+        label: Option<String>,
+    ) {
+        if address.is_empty() || address.contains("._adb") {
+            return;
+        }
+        let now_ts = chrono::Utc::now().timestamp();
+        self.prefs = Prefs::load();
+        self.prefs.upsert_network_history(NetworkEndpoint {
+            platform,
+            address: address.to_string(),
+            label,
+            last_connected_ts: Some(now_ts),
+        });
+        let _ = self.prefs.save_network_history();
+        self.emit(UiEvent::NetworkHistory(self.prefs.network_history.clone()));
     }
 
     fn handle_discovery(&mut self, snapshot: DiscoverySnapshot) {
@@ -692,20 +1034,38 @@ impl Worker {
             }
         }
 
-        let ready_serials: HashSet<&str> = devices
-            .iter()
-            .filter(|d| d.can_mirror())
-            .map(|d| d.serial.as_str())
-            .collect();
+        let mut ready_serials: HashSet<&str> = HashSet::new();
+        for d in &devices {
+            if d.can_mirror() {
+                ready_serials.insert(d.serial.as_str());
+            }
+            if let Some(net_serial) = d.paired_network_serial.as_deref() {
+                ready_serials.insert(net_serial);
+            }
+        }
         self.auto_attempted
             .retain(|serial| ready_serials.contains(serial.as_str()));
 
-        let live: Vec<String> = self.sessions.keys().cloned().collect();
-        for serial in live {
-            if !ready_serials.contains(serial.as_str()) {
-                self.want_serials.remove(&serial);
-                self.stop_session(&serial, "设备已断开");
+        let live: Vec<(String, bool)> = self
+            .sessions
+            .iter()
+            .map(|(serial, session)| (serial.clone(), session.is_network()))
+            .collect();
+        for (serial, is_network) in live {
+            if ready_serials.contains(serial.as_str()) {
+                self.missing_poll_counts.remove(&serial);
+                continue;
             }
+            if is_network {
+                let misses = self.missing_poll_counts.entry(serial.clone()).or_insert(0);
+                *misses = misses.saturating_add(1);
+                if *misses < 3 {
+                    continue;
+                }
+            }
+            self.missing_poll_counts.remove(&serial);
+            self.want_serials.remove(&serial);
+            self.stop_session(&serial, "设备已断开");
         }
 
         let in_flight: Vec<String> = self.connecting.keys().cloned().collect();
@@ -733,9 +1093,13 @@ impl Worker {
         }
 
         if self.sessions.is_empty() && self.connecting.is_empty() && self.want_serials.is_empty() {
-            let ready: Vec<_> = devices.iter().filter(|d| d.can_mirror()).cloned().collect();
-            if ready.len() == 1 {
-                let serial = ready[0].serial.clone();
+            let ready_usb: Vec<_> = devices
+                .iter()
+                .filter(|d| d.can_auto_mirror())
+                .cloned()
+                .collect();
+            if ready_usb.len() == 1 {
+                let serial = ready_usb[0].serial.clone();
                 if self.auto_attempted.insert(serial.clone()) {
                     self.want_serials.insert(serial.clone());
                     if let Err(err) = self.begin_connect(&serial, false) {
@@ -864,15 +1228,13 @@ impl Worker {
                         devices.extend(list);
                     }
                 }
+                let devices = deduplicate_devices(devices);
                 devices
                     .into_iter()
                     .find(|d| d.serial == serial)
                     .ok_or_else(|| anyhow!("设备已断开"))?
             }
         };
-        if !device.usb {
-            bail!("第一期不支持无线投屏");
-        }
         if !device.can_mirror() {
             bail!("{}", device.reason);
         }
@@ -889,19 +1251,23 @@ impl Worker {
             },
         );
 
+        let is_network = device.is_network();
         let initial_stage = if quality_switch {
             "正在切换清晰度…".to_string()
         } else {
-            match device.platform {
-                Platform::Android => "正在连接 Android…".to_string(),
-                Platform::Ios => "正在连接 iPhone…".to_string(),
-                Platform::Harmony => "正在连接 HarmonyOS…".to_string(),
+            match (device.platform, is_network) {
+                (Platform::Android, true) => "正在无线连接 Android…".to_string(),
+                (Platform::Android, false) => "正在连接 Android…".to_string(),
+                (Platform::Ios, _) => "正在连接 iPhone…".to_string(),
+                (Platform::Harmony, true) => "正在无线连接 HarmonyOS…".to_string(),
+                (Platform::Harmony, false) => "正在连接 HarmonyOS…".to_string(),
             }
         };
         self.emit(UiEvent::Connecting {
             serial: serial.to_string(),
             name: device.name.clone(),
             platform: device.platform,
+            is_network,
             stage: initial_stage,
         });
 
@@ -1008,13 +1374,18 @@ impl Worker {
 
                 let name = connected.session.name().to_string();
                 let platform = connected.session.platform();
+                let is_network = connected.session.is_network();
                 self.prefs.last_serial = Some(serial.clone());
                 let _ = self.prefs.save_session_state();
+                if is_network {
+                    self.record_network_history(platform, &serial, Some(name.clone()));
+                }
 
                 self.emit(UiEvent::Connected {
                     name,
                     serial: serial.clone(),
                     platform,
+                    is_network,
                 });
                 self.emit(UiEvent::Quality {
                     serial: serial.clone(),
@@ -1138,6 +1509,7 @@ impl Worker {
     }
 
     fn stop_session(&mut self, serial: &str, reason: &str) {
+        self.missing_poll_counts.remove(serial);
         if reason != "正在切换清晰度" {
             self.replay_display_off.remove(serial);
         }
@@ -1210,10 +1582,18 @@ impl Worker {
             serial: serial.to_string(),
             enabled,
         });
+        let is_android_network = matches!(
+            self.sessions.get(serial),
+            Some(LiveSession::Android(android)) if android.is_network
+        );
         self.emit_status(
             Some(serial.to_string()),
             if enabled {
-                "已开启永不熄屏"
+                if is_android_network {
+                    "已开启永不熄屏（无线模式仅在充电时生效）"
+                } else {
+                    "已开启永不熄屏"
+                }
             } else {
                 "已关闭永不熄屏"
             },
@@ -1336,15 +1716,7 @@ fn teardown_live_session(
                 let _ = t.join();
             }
             if let Some(adb) = adb {
-                let _ = adb::run_adb(
-                    &adb,
-                    Some(&android.serial),
-                    &[
-                        "reverse",
-                        "--remove",
-                        &format!("localabstract:{}", android.socket_name),
-                    ],
-                );
+                remove_tunnel(&adb, &android.serial, &android.tunnel);
                 if !is_quality_switch {
                     if let Some(original) = stay_awake_original {
                         let _ = adb::put_setting(
@@ -1388,10 +1760,12 @@ fn connect_device_task(
     worker_tx: Sender<WorkerMsg>,
     cancel: Arc<AtomicBool>,
 ) -> Result<ConnectedSession> {
+    let is_network = device.is_network();
     match device.platform {
         Platform::Android => connect_android_task(
             &device.serial,
             device.name,
+            is_network,
             adb,
             prefs,
             mailbox,
@@ -1414,6 +1788,7 @@ fn connect_device_task(
             &device.serial,
             device.name,
             quality_switch,
+            is_network,
             hdc,
             prefs,
             mailbox,
@@ -1436,6 +1811,7 @@ fn send_stage(worker_tx: &Sender<WorkerMsg>, serial: &str, message: impl Into<St
 fn connect_android_task(
     serial: &str,
     fallback_name: String,
+    is_network: bool,
     adb: Option<PathBuf>,
     prefs: Prefs,
     mailbox: FrameMailbox,
@@ -1488,7 +1864,7 @@ fn connect_android_task(
                 None
             }
         });
-        let h_push = scope.spawn(|| adb::push_server(&adb_path, serial, &server_path));
+        let h_push = scope.spawn(|| adb::push_server(&adb_path, serial, &server_path, is_network));
         (
             h_sdk.join().unwrap_or(0),
             h_orig.join().unwrap_or(None),
@@ -1506,7 +1882,7 @@ fn connect_android_task(
     }
     push_res?;
 
-    let selected_quality = prefs.quality_for(serial);
+    let selected_quality = prefs.quality_for_device(serial, Platform::Android, is_network);
     let mut quality = selected_quality;
     let mut last_err = anyhow!("无法启动投屏");
     let mut retried_push = false;
@@ -1521,6 +1897,7 @@ fn connect_android_task(
             fallback_name.clone(),
             quality,
             stay_awake,
+            is_network,
             mailbox.clone(),
             events.clone(),
             wake_tx.clone(),
@@ -1550,7 +1927,7 @@ fn connect_android_task(
                     retried_push = true;
                     adb::invalidate_server_push(serial);
                     send_stage(&worker_tx, serial, "正在重新推送投屏组件…");
-                    if adb::push_server(&adb_path, serial, &server_path).is_ok() {
+                    if adb::push_server(&adb_path, serial, &server_path, is_network).is_ok() {
                         continue;
                     }
                 }
@@ -1633,6 +2010,7 @@ fn connect_ios_task(
         session: LiveSession::Ios(IosLiveSession {
             serial: serial.to_string(),
             name,
+            is_network: false,
             quality,
             inner,
             record_tap,
@@ -1654,6 +2032,7 @@ fn connect_harmony_task(
     serial: &str,
     fallback_name: String,
     quality_switch: bool,
+    is_network: bool,
     hdc: Option<PathBuf>,
     prefs: Prefs,
     mailbox: FrameMailbox,
@@ -1674,7 +2053,7 @@ fn connect_harmony_task(
         let _ = harmony::set_stay_awake(&hdc_path, serial, true);
     }
 
-    let selected_quality = prefs.quality_for(serial);
+    let selected_quality = prefs.quality_for_device(serial, Platform::Harmony, is_network);
     let mut quality = selected_quality;
     let mut last_err = anyhow!("无法启动 HarmonyOS 投屏");
     let serial_for_status = serial.to_string();
@@ -1699,6 +2078,7 @@ fn connect_harmony_task(
             fallback_name.clone(),
             quality,
             quality_switch,
+            is_network,
             on_status.clone(),
             cancel.clone(),
         ) {
@@ -1727,6 +2107,7 @@ fn connect_harmony_task(
                     session: LiveSession::Harmony(HarmonyLiveSession {
                         serial: serial.to_string(),
                         name,
+                        is_network,
                         quality,
                         inner,
                         video_thread: Some(video_thread),

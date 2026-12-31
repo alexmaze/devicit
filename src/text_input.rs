@@ -21,6 +21,7 @@ pub struct TextInput {
     placeholder: SharedString,
     selected_range: Range<usize>,
     marked_range: Option<Range<usize>>,
+    clear_on_submit: bool,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -33,7 +34,27 @@ impl TextInput {
             placeholder: placeholder.into(),
             selected_range: 0..0,
             marked_range: None,
+            clear_on_submit: true,
         }
+    }
+
+    pub fn new_field(cx: &mut Context<Self>, placeholder: impl Into<SharedString>) -> Self {
+        let mut input = Self::new(cx, placeholder);
+        input.clear_on_submit = false;
+        input
+    }
+
+    pub fn text(&self) -> &str {
+        self.content.as_ref()
+    }
+
+    pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let text: SharedString = text.into();
+        let len = text.len();
+        self.content = text;
+        self.selected_range = len..len;
+        self.marked_range = None;
+        cx.notify();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -155,7 +176,13 @@ impl TextInput {
 
         match key {
             "enter" => {
-                let text = self.take_committed(cx);
+                let text = if self.clear_on_submit {
+                    self.take_committed(cx)
+                } else if self.marked_range.is_some() {
+                    String::new()
+                } else {
+                    self.content.to_string()
+                };
                 if !text.is_empty() {
                     cx.emit(TextInputEvent::Submit(text));
                 }
@@ -457,7 +484,10 @@ impl gpui::Render for TextInput {
         };
 
         div()
-            .id("ime-input")
+            .id(SharedString::from(format!(
+                "text-input-{}",
+                cx.entity_id().as_u64()
+            )))
             .flex_1()
             .h(px(30.))
             .px(px(10.))

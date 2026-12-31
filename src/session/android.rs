@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -22,10 +22,16 @@ use super::record::{PassthroughSeed, RecordHandle, RecordTap};
 use super::telemetry::FrameTelemetry;
 use super::{FrameMailbox, UiEvent, WorkerMsg};
 
+pub(super) enum AndroidTunnel {
+    Reverse { socket_name: String },
+    Forward { local_port: u16 },
+}
+
 pub(super) struct AndroidSession {
     pub serial: String,
     pub name: String,
-    pub socket_name: String,
+    pub tunnel: AndroidTunnel,
+    pub is_network: bool,
     pub quality: QualityPreset,
     pub input_tx: Sender<InputEvent>,
     pub child: Child,
@@ -45,6 +51,7 @@ pub(super) fn connect_android_once(
     fallback_name: String,
     quality: QualityPreset,
     stay_awake: bool,
+    is_network: bool,
     mailbox: FrameMailbox,
     events: Arc<Mutex<Vec<UiEvent>>>,
     wake_tx: SyncSender<()>,
@@ -54,6 +61,96 @@ pub(super) fn connect_android_once(
     if cancel.load(Ordering::Relaxed) {
         bail!("已取消连接");
     }
+
+    match connect_android_reverse(
+        adb_path,
+        serial,
+        fallback_name.clone(),
+        quality,
+        stay_awake,
+        is_network,
+        mailbox.clone(),
+        events.clone(),
+        wake_tx.clone(),
+        worker_tx.clone(),
+        cancel,
+    ) {
+        Ok(session) => Ok(session),
+        Err(reverse_err) => {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("已取消连接");
+            }
+            log::warn!(
+                "android reverse tunnel failed for {serial} (network={is_network}): {reverse_err}; trying forward fallback"
+            );
+            connect_android_forward(
+                adb_path,
+                serial,
+                fallback_name,
+                quality,
+                stay_awake,
+                is_network,
+                mailbox,
+                events,
+                wake_tx,
+                worker_tx,
+                cancel,
+            )
+            .map_err(|forward_err| {
+                anyhow::anyhow!("{reverse_err}（forward 兜底失败: {forward_err}）")
+            })
+        }
+    }
+}
+
+fn scrcpy_server_args(
+    scid: u32,
+    quality: QualityPreset,
+    stay_awake: bool,
+    tunnel_forward: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "shell".to_string(),
+        "CLASSPATH=/data/local/tmp/scrcpy-server.jar".to_string(),
+        "app_process".to_string(),
+        "/".to_string(),
+        "com.genymobile.scrcpy.Server".to_string(),
+        "5.2".to_string(),
+        format!("scid={scid:08x}"),
+        "log_level=info".to_string(),
+        "audio=false".to_string(),
+        "control=true".to_string(),
+        "video=true".to_string(),
+        "video_codec=h264".to_string(),
+        format!("video_bit_rate={}", quality.bit_rate()),
+        format!("max_fps={}", quality.max_fps()),
+        format!("stay_awake={stay_awake}"),
+        "power_on=true".to_string(),
+        "clipboard_autosync=false".to_string(),
+    ];
+    if tunnel_forward {
+        args.push("tunnel_forward=true".to_string());
+    }
+    if quality.max_size() > 0 {
+        args.push(format!("max_size={}", quality.max_size()));
+    }
+    args
+}
+
+#[allow(clippy::too_many_arguments)]
+fn connect_android_reverse(
+    adb_path: &Path,
+    serial: &str,
+    fallback_name: String,
+    quality: QualityPreset,
+    stay_awake: bool,
+    is_network: bool,
+    mailbox: FrameMailbox,
+    events: Arc<Mutex<Vec<UiEvent>>>,
+    wake_tx: SyncSender<()>,
+    worker_tx: Sender<WorkerMsg>,
+    cancel: &AtomicBool,
+) -> Result<AndroidSession> {
     let scid: u32 = rand_scid();
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -76,28 +173,7 @@ pub(super) fn connect_android_once(
         bail!("已取消连接");
     }
 
-    let mut args = vec![
-        "shell".to_string(),
-        "CLASSPATH=/data/local/tmp/scrcpy-server.jar".to_string(),
-        "app_process".to_string(),
-        "/".to_string(),
-        "com.genymobile.scrcpy.Server".to_string(),
-        "5.2".to_string(),
-        format!("scid={scid:08x}"),
-        "log_level=info".to_string(),
-        "audio=false".to_string(),
-        "control=true".to_string(),
-        "video=true".to_string(),
-        "video_codec=h264".to_string(),
-        format!("video_bit_rate={}", quality.bit_rate()),
-        format!("max_fps={}", quality.max_fps()),
-        format!("stay_awake={stay_awake}"),
-        "power_on=true".to_string(),
-        "clipboard_autosync=false".to_string(),
-    ];
-    if quality.max_size() > 0 {
-        args.push(format!("max_size={}", quality.max_size()));
-    }
+    let args = scrcpy_server_args(scid, quality, stay_awake, false);
     let mut child = Command::new(adb_path)
         .arg("-s")
         .arg(serial)
@@ -116,19 +192,208 @@ pub(super) fn connect_android_once(
             &["reverse", "--remove", &format!("localabstract:{socket_name}")],
         );
     };
-    let video = accept_timeout(&listener, Duration::from_secs(8), cancel).inspect_err(|_| {
+    let accept_wait = if is_network {
+        Duration::from_secs(12)
+    } else {
+        Duration::from_secs(8)
+    };
+    let video = accept_timeout(&listener, accept_wait, cancel).inspect_err(|_| {
         let _ = child.kill();
         let _ = child.wait();
         cleanup_reverse();
     })?;
-    let control = accept_timeout(&listener, Duration::from_secs(8), cancel).inspect_err(|_| {
+    let control = accept_timeout(&listener, accept_wait, cancel).inspect_err(|_| {
         let _ = child.kill();
         let _ = child.wait();
         cleanup_reverse();
     })?;
+
+    finish_android_handshake(
+        adb_path,
+        serial,
+        fallback_name,
+        quality,
+        is_network,
+        AndroidTunnel::Reverse { socket_name },
+        child,
+        video,
+        control,
+        mailbox,
+        events,
+        wake_tx,
+        worker_tx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn connect_android_forward(
+    adb_path: &Path,
+    serial: &str,
+    fallback_name: String,
+    quality: QualityPreset,
+    stay_awake: bool,
+    is_network: bool,
+    mailbox: FrameMailbox,
+    events: Arc<Mutex<Vec<UiEvent>>>,
+    wake_tx: SyncSender<()>,
+    worker_tx: Sender<WorkerMsg>,
+    cancel: &AtomicBool,
+) -> Result<AndroidSession> {
+    let scid: u32 = rand_scid();
+    let socket_name = format!("scrcpy_{scid:08x}");
+    let local_port = allocate_forward_port(adb_path, serial, &socket_name)?;
+    let cleanup_forward = || {
+        let _ = adb::run_adb(
+            adb_path,
+            Some(serial),
+            &["forward", "--remove", &format!("tcp:{local_port}")],
+        );
+    };
+    if cancel.load(Ordering::Relaxed) {
+        cleanup_forward();
+        bail!("已取消连接");
+    }
+
+    let args = scrcpy_server_args(scid, quality, stay_awake, true);
+    let mut child = Command::new(adb_path)
+        .arg("-s")
+        .arg(serial)
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .inspect_err(|_| cleanup_forward())
+        .context("无法启动 scrcpy-server")?;
+    drain_child_logs(&mut child);
+
+    let wait = if is_network {
+        Duration::from_secs(12)
+    } else {
+        Duration::from_secs(8)
+    };
+    let video = connect_forward_video(local_port, wait, cancel).inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
+        cleanup_forward();
+    })?;
+    let control = connect_forward_control(local_port, Duration::from_secs(5), cancel).inspect_err(
+        |_| {
+            let _ = child.kill();
+            let _ = child.wait();
+            cleanup_forward();
+        },
+    )?;
+
+    finish_android_handshake(
+        adb_path,
+        serial,
+        fallback_name,
+        quality,
+        is_network,
+        AndroidTunnel::Forward { local_port },
+        child,
+        video,
+        control,
+        mailbox,
+        events,
+        wake_tx,
+        worker_tx,
+    )
+}
+
+fn allocate_forward_port(adb_path: &Path, serial: &str, socket_name: &str) -> Result<u16> {
+    let remote = format!("localabstract:{socket_name}");
+    if let Ok(out) = adb::run_adb(adb_path, Some(serial), &["forward", "tcp:0", &remote]) {
+        if let Ok(port) = out.trim().parse::<u16>() {
+            if port > 0 {
+                return Ok(port);
+            }
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    adb::run_adb(
+        adb_path,
+        Some(serial),
+        &["forward", &format!("tcp:{port}"), &remote],
+    )?;
+    Ok(port)
+}
+
+fn connect_forward_video(
+    local_port: u16,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("已取消连接");
+        }
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", local_port)) {
+            let _ = stream.set_nodelay(true);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+            let mut dummy = [0u8; 1];
+            match stream.read_exact(&mut dummy) {
+                Ok(()) => return Ok(stream),
+                Err(_) => {
+                    drop(stream);
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    bail!("等待设备 forward 通道连接超时")
+}
+
+fn connect_forward_control(
+    local_port: u16,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("已取消连接");
+        }
+        if let Ok(stream) = TcpStream::connect(("127.0.0.1", local_port)) {
+            let _ = stream.set_nodelay(true);
+            return Ok(stream);
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    bail!("等待设备控制通道连接超时")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_android_handshake(
+    adb_path: &Path,
+    serial: &str,
+    fallback_name: String,
+    quality: QualityPreset,
+    is_network: bool,
+    tunnel: AndroidTunnel,
+    mut child: Child,
+    video: TcpStream,
+    control: TcpStream,
+    mailbox: FrameMailbox,
+    events: Arc<Mutex<Vec<UiEvent>>>,
+    wake_tx: SyncSender<()>,
+    worker_tx: Sender<WorkerMsg>,
+) -> Result<AndroidSession> {
+    let cleanup = |child: &mut Child, tunnel: &AndroidTunnel| {
+        let _ = child.kill();
+        let _ = child.wait();
+        remove_tunnel(adb_path, serial, tunnel);
+    };
     video.set_nodelay(true)?;
     control.set_nodelay(true)?;
-    video.set_read_timeout(Some(Duration::from_secs(5)))?;
+    video.set_read_timeout(Some(if is_network {
+        Duration::from_secs(8)
+    } else {
+        Duration::from_secs(5)
+    }))?;
 
     let mut video_reader = video;
     let stream_name = protocol::read_device_name(&mut video_reader).ok();
@@ -139,13 +404,15 @@ pub(super) fn connect_android_once(
         stream_name.as_deref(),
         serial,
     );
-    let codec = protocol::read_codec_id(&mut video_reader).inspect_err(|_| {
-        let _ = child.kill();
-        let _ = child.wait();
-    })?;
+    let codec = match protocol::read_codec_id(&mut video_reader) {
+        Ok(c) => c,
+        Err(err) => {
+            cleanup(&mut child, &tunnel);
+            return Err(err);
+        }
+    };
     if codec != protocol::CODEC_H264 {
-        let _ = child.kill();
-        let _ = child.wait();
+        cleanup(&mut child, &tunnel);
         bail!("设备未输出 H.264");
     }
     let video = VideoStream::new(video_reader)?;
@@ -191,7 +458,8 @@ pub(super) fn connect_android_once(
     Ok(AndroidSession {
         serial: serial.to_string(),
         name,
-        socket_name,
+        tunnel,
+        is_network,
         quality,
         input_tx,
         child,
@@ -203,6 +471,27 @@ pub(super) fn connect_android_once(
         seed,
         display_on: true,
     })
+}
+
+pub(super) fn remove_tunnel(adb_path: &Path, serial: &str, tunnel: &AndroidTunnel) {
+    match tunnel {
+        AndroidTunnel::Reverse { socket_name } => {
+            let _ = adb::run_adb_timeout(
+                adb_path,
+                Some(serial),
+                &["reverse", "--remove", &format!("localabstract:{socket_name}")],
+                Duration::from_secs(3),
+            );
+        }
+        AndroidTunnel::Forward { local_port } => {
+            let _ = adb::run_adb_timeout(
+                adb_path,
+                Some(serial),
+                &["forward", "--remove", &format!("tcp:{local_port}")],
+                Duration::from_secs(3),
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

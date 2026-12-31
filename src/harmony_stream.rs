@@ -40,12 +40,14 @@ pub struct HarmonySession {
 pub type StatusCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 impl HarmonySession {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         hdc: &Path,
         serial: &str,
         fallback_name: String,
         quality: crate::prefs::QualityPreset,
         quality_switch: bool,
+        is_network: bool,
         on_status: StatusCallback,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self> {
@@ -65,6 +67,7 @@ impl HarmonySession {
                 fallback_name,
                 quality,
                 quality_switch,
+                is_network,
                 on_status,
                 event_tx,
                 input_rx,
@@ -74,7 +77,7 @@ impl HarmonySession {
             ));
         });
 
-        let deadline = Instant::now() + Duration::from_secs(40);
+        let deadline = Instant::now() + Duration::from_secs(if is_network { 55 } else { 40 });
         loop {
             if stop.load(Ordering::Relaxed) {
                 drop(input_tx);
@@ -181,6 +184,7 @@ async fn run_session(
     fallback_name: String,
     quality: crate::prefs::QualityPreset,
     quality_switch: bool,
+    is_network: bool,
     on_status: StatusCallback,
     events: Sender<HarmonyEvent>,
     input_rx: Receiver<InputEvent>,
@@ -194,6 +198,7 @@ async fn run_session(
         &fallback_name,
         quality,
         quality_switch,
+        is_network,
         &on_status,
         &stop,
     )
@@ -224,12 +229,14 @@ async fn run_session(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_capture(
     hdc_path: &Path,
     serial: &str,
     fallback_name: &str,
     quality: crate::prefs::QualityPreset,
     quality_switch: bool,
+    is_network: bool,
     on_status: &StatusCallback,
     stop: &AtomicBool,
 ) -> Result<Started> {
@@ -249,7 +256,7 @@ async fn start_capture(
         bail!("已取消连接");
     }
     let unix = harmony::uses_unix_socket(&version);
-    harmony::push_agent(hdc_path, serial, &version)?;
+    harmony::push_agent(hdc_path, serial, &version, is_network)?;
     on_status("正在启动 HarmonyOS 控制通道…".into());
     start_uitest(hdc_path, serial, stop).await?;
     let params = CaptureParams::from_quality(quality);
@@ -259,7 +266,17 @@ async fn start_capture(
             bail!("已取消连接");
         }
         on_status("正在启动 HarmonyOS 投屏服务…".into());
-        match start_with_server(hdc_path, serial, fallback_name, unix, params, server, stop).await {
+        match start_with_server(
+            hdc_path,
+            serial,
+            fallback_name,
+            unix,
+            is_network,
+            params,
+            server,
+            stop,
+        )
+        .await {
             Ok(started) => {
                 harmony::remember_working_server(serial, server);
                 return Ok(started);
@@ -302,11 +319,13 @@ async fn start_uitest(hdc_path: &Path, serial: &str, stop: &AtomicBool) -> Resul
     bail!("无法启动 uitest 控制通道")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_with_server(
     hdc_path: &Path,
     serial: &str,
     fallback_name: &str,
     unix: bool,
+    is_network: bool,
     params: CaptureParams,
     server: &'static str,
     stop: &AtomicBool,
@@ -314,7 +333,7 @@ async fn start_with_server(
     if stop.load(Ordering::Relaxed) {
         bail!("已取消连接");
     }
-    harmony::push_server(hdc_path, serial, server)?;
+    harmony::push_server(hdc_path, serial, server, is_network)?;
     let args = params.daemon_args(unix);
     let mut daemon_args = vec![
         "/system/bin/uitest",
@@ -384,8 +403,8 @@ async fn start_with_server(
         )?;
     }
 
-    wait_for_tcp(grpc_port).await?;
-    wait_for_tcp(uitest_port).await?;
+    wait_for_tcp(grpc_port, is_network).await?;
+    wait_for_tcp(uitest_port, is_network).await?;
     let screen = harmony::screen_size(hdc_path, serial);
     let input = HarmonyInput::connect(hdc_path, serial, uitest_port, screen)?;
 
@@ -864,8 +883,8 @@ async fn wait_for_socket(hdc_path: &Path, serial: &str, unix: bool) -> Result<()
     Ok(())
 }
 
-async fn wait_for_tcp(port: u16) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(6);
+async fn wait_for_tcp(port: u16, is_network: bool) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(if is_network { 10 } else { 6 });
     let mut poll_ms = 40u64;
     while Instant::now() < deadline {
         if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
@@ -883,20 +902,27 @@ fn free_port() -> Result<u16> {
 }
 
 fn stop_casting(hdc_path: &Path, serial: &str) {
-    let _ = hdc::shell(
+    let _ = hdc::shell_timeout(
         hdc_path,
         serial,
         "ps -ef | grep 'extension-name libscreen_casting' | grep -v grep | awk '{print $2}' | xargs kill -9",
+        Duration::from_secs(2),
     );
 }
 
 fn cleanup(hdc_path: &Path, serial: &str) {
-    let _ = hdc::shell(
+    let _ = hdc::shell_timeout(
         hdc_path,
         serial,
         "pidof uitest | xargs kill -9",
+        Duration::from_secs(2),
     );
-    if let Ok(list) = hdc::run_hdc(hdc_path, Some(serial), &["fport", "ls"]) {
+    if let Ok(list) = hdc::run_hdc_timeout(
+        hdc_path,
+        Some(serial),
+        &["fport", "ls"],
+        Duration::from_secs(2),
+    ) {
         for line in list.lines() {
             let line = line.trim();
             if line.is_empty() || line.eq_ignore_ascii_case("[empty]") {
@@ -938,6 +964,7 @@ mod tests {
             serial,
             "HarmonyOS".into(),
             crate::prefs::QualityPreset::Balanced,
+            false,
             false,
             Arc::new(|_| {}),
             Arc::new(AtomicBool::new(false)),

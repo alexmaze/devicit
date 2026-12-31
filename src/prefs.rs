@@ -7,7 +7,10 @@ use anyhow::Result;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::device::Platform;
 use crate::paths::{ensure_dir, prefs_path, support_dir};
+
+pub const MAX_NETWORK_HISTORY: usize = 12;
 
 fn prefs_file_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -115,6 +118,16 @@ impl Default for UpdatePrefs {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkEndpoint {
+    pub platform: Platform,
+    pub address: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub last_connected_ts: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DevicePrefs {
     #[serde(default = "default_crosshair")]
@@ -161,6 +174,8 @@ pub struct Prefs {
     pub devices: HashMap<String, DevicePrefs>,
     #[serde(default)]
     pub update: UpdatePrefs,
+    #[serde(default)]
+    pub network_history: Vec<NetworkEndpoint>,
 }
 
 impl Default for Prefs {
@@ -179,6 +194,7 @@ impl Default for Prefs {
             stay_awake_originals: HashMap::new(),
             devices: HashMap::new(),
             update: UpdatePrefs::default(),
+            network_history: Vec::new(),
         }
     }
 }
@@ -239,6 +255,50 @@ impl Prefs {
             .get(serial)
             .and_then(|device| device.quality)
             .unwrap_or(self.quality)
+    }
+
+    pub fn quality_for_device(
+        &self,
+        serial: &str,
+        platform: Platform,
+        is_network: bool,
+    ) -> QualityPreset {
+        if let Some(explicit) = self.devices.get(serial).and_then(|device| device.quality) {
+            return explicit;
+        }
+        if is_network && matches!(platform, Platform::Harmony) {
+            return QualityPreset::Smooth;
+        }
+        self.quality
+    }
+
+    pub fn upsert_network_history(&mut self, mut entry: NetworkEndpoint) {
+        let existing_label = self
+            .network_history
+            .iter()
+            .find(|item| item.platform == entry.platform && item.address == entry.address)
+            .and_then(|item| item.label.clone());
+        if entry.label.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            entry.label = existing_label;
+        }
+        self.network_history
+            .retain(|item| !(item.platform == entry.platform && item.address == entry.address));
+        self.network_history.insert(0, entry);
+        self.network_history.truncate(MAX_NETWORK_HISTORY);
+    }
+
+    pub fn remove_network_history(&mut self, platform: Platform, address: &str) -> bool {
+        let before = self.network_history.len();
+        self.network_history
+            .retain(|item| !(item.platform == platform && item.address == address));
+        self.network_history.len() != before
+    }
+
+    pub fn save_network_history(&self) -> Result<()> {
+        let _guard = prefs_file_lock().lock();
+        let mut disk = Self::load();
+        disk.network_history = self.network_history.clone();
+        disk.save()
     }
 
     pub fn display_on_for(&self, serial: &str) -> bool {
@@ -470,5 +530,61 @@ mod tests {
         assert!(!merged.stay_awake_for("SERIAL-A"));
         assert_eq!(merged.quality_for("SERIAL-A"), QualityPreset::Native);
         assert!(!merged.display_on_for("SERIAL-A"));
+    }
+
+    #[test]
+    fn harmony_network_defaults_to_smooth_unless_explicitly_set() {
+        let mut prefs = Prefs::default();
+        assert_eq!(
+            prefs.quality_for_device("192.168.1.20:5555", Platform::Harmony, true),
+            QualityPreset::Smooth
+        );
+        assert_eq!(
+            prefs.quality_for_device("7GK0226804002234", Platform::Harmony, false),
+            QualityPreset::Balanced
+        );
+        assert_eq!(
+            prefs.quality_for_device("192.168.1.10:5555", Platform::Android, true),
+            QualityPreset::Balanced
+        );
+        prefs.set_device_quality("192.168.1.20:5555", QualityPreset::Native);
+        assert_eq!(
+            prefs.quality_for_device("192.168.1.20:5555", Platform::Harmony, true),
+            QualityPreset::Native
+        );
+    }
+
+    #[test]
+    fn network_history_dedups_preserves_label_and_caps_size() {
+        let mut prefs: Prefs = serde_json::from_str(old_prefs_json()).unwrap();
+        assert!(prefs.network_history.is_empty());
+
+        prefs.upsert_network_history(NetworkEndpoint {
+            platform: Platform::Android,
+            address: "192.168.1.10:5555".into(),
+            label: Some("Pixel 9".into()),
+            last_connected_ts: Some(100),
+        });
+        prefs.upsert_network_history(NetworkEndpoint {
+            platform: Platform::Android,
+            address: "192.168.1.10:5555".into(),
+            label: None,
+            last_connected_ts: Some(200),
+        });
+        assert_eq!(prefs.network_history.len(), 1);
+        assert_eq!(prefs.network_history[0].label.as_deref(), Some("Pixel 9"));
+        assert_eq!(prefs.network_history[0].last_connected_ts, Some(200));
+
+        for i in 0..20 {
+            prefs.upsert_network_history(NetworkEndpoint {
+                platform: Platform::Harmony,
+                address: format!("192.168.1.{}:5555", 50 + i),
+                label: None,
+                last_connected_ts: Some(300 + i as i64),
+            });
+        }
+        assert_eq!(prefs.network_history.len(), MAX_NETWORK_HISTORY);
+        assert!(prefs.remove_network_history(Platform::Harmony, "192.168.1.69:5555"));
+        assert_eq!(prefs.network_history.len(), MAX_NETWORK_HISTORY - 1);
     }
 }
