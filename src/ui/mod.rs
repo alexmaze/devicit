@@ -1,3 +1,4 @@
+mod pin;
 mod surface;
 
 use std::cell::Cell;
@@ -18,9 +19,7 @@ use gpui::{
     prelude::*, px, radians, relative, rgba, size, svg,
 };
 use objc2::Message;
-use objc2_app_kit::{
-    NSCursor, NSFloatingWindowLevel, NSNormalWindowLevel, NSView, NSViewLayerContentsPlacement,
-};
+use objc2_app_kit::{NSCursor, NSView, NSViewLayerContentsPlacement};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::CATransaction;
 use raw_window_handle::RawWindowHandle;
@@ -86,28 +85,6 @@ fn build_menus(auto_check: bool, always_on_top: bool) -> [Menu; 1] {
         MenuItem::separator(),
         MenuItem::action("退出", Quit),
     ])]
-}
-
-fn apply_always_on_top(window: &Window, enabled: bool) {
-    let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-        return;
-    };
-    let level = if enabled {
-        NSFloatingWindowLevel
-    } else {
-        NSNormalWindowLevel
-    };
-    // SAFETY: `AppKitWindowHandle::ns_view` points to the live `NSView` owned by
-    // `window`, and GPUI invokes window callbacks on the macOS main thread.
-    unsafe {
-        let ns_view = appkit.ns_view.cast::<NSView>().as_ref();
-        if let Some(ns_window) = ns_view.window() {
-            ns_window.setLevel(level);
-        }
-    }
 }
 
 fn configure_window_layer_placement(window: &Window) {
@@ -185,7 +162,7 @@ pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
         },
         move |window, cx| {
             window.set_window_title("Devicit");
-            apply_always_on_top(window, prefs.always_on_top);
+            pin::install(window, prefs.always_on_top);
             configure_window_layer_placement(window);
             let fast_tick = Arc::new(AtomicBool::new(false));
             let view = cx.new(|cx| {
@@ -217,6 +194,7 @@ pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
                     // this tick and retry on the next wake instead.
                     let _ = window_handle.update(cx, |_, window, cx| {
                         if activated {
+                            pin::recall_external_activate();
                             cx.activate(true);
                         }
                         view_clone.update(cx, |app, cx| app.tick(window, cx));
@@ -1629,7 +1607,7 @@ impl DevicitApp {
     fn toggle_always_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = !self.prefs.always_on_top;
         self.prefs.always_on_top = next;
-        apply_always_on_top(window, next);
+        pin::set_always_on_top(window, next);
         cx.set_menus(build_menus(self.prefs.update.auto_check, next));
         let prefs_snapshot = self.prefs.clone();
         cx.background_executor()
