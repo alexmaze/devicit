@@ -50,10 +50,11 @@ impl IosSession {
         fallback_name: String,
         on_frame: FrameCallback,
         on_event: EventCallback,
+        cancel: Arc<AtomicBool>,
     ) -> Result<Self> {
         let (input_tx, input_rx) = tokio_mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = cancel;
         let stop_thread = stop.clone();
         let udid_owned = udid.to_string();
         let thread = thread::Builder::new()
@@ -71,26 +72,37 @@ impl IosSession {
             })
             .context("无法启动 iOS 投屏线程")?;
 
-        match ready_rx.recv_timeout(Duration::from_secs(45)) {
-            Ok(Ok(name)) => Ok(Self {
-                name,
-                input_tx: Some(input_tx),
-                stop,
-                thread: Some(thread),
-            }),
-            Ok(Err(err)) => {
-                stop.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            if stop.load(Ordering::Relaxed) {
                 drop(input_tx);
-                let _ = thread.join();
-                Err(anyhow!(err))
+                bail!("已取消连接");
             }
-            Err(RecvTimeoutError::Timeout) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 stop.store(true, Ordering::Relaxed);
                 drop(input_tx);
                 bail!("启动 iOS 投屏超时");
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                bail!("iOS 投屏线程已退出");
+            match ready_rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(Ok(name)) => {
+                    return Ok(Self {
+                        name,
+                        input_tx: Some(input_tx),
+                        stop,
+                        thread: Some(thread),
+                    });
+                }
+                Ok(Err(err)) => {
+                    stop.store(true, Ordering::Relaxed);
+                    drop(input_tx);
+                    let _ = thread.join();
+                    return Err(anyhow!(err));
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    bail!("iOS 投屏线程已退出");
+                }
             }
         }
     }
@@ -129,8 +141,14 @@ async fn run_session(
     ready_tx: Sender<Result<String, String>>,
     stop: Arc<AtomicBool>,
 ) {
-    match start_media(&udid, &fallback_name).await {
+    match start_media(&udid, &fallback_name, &on_event, &stop).await {
         Ok(started) => {
+            if stop.load(Ordering::Relaxed) {
+                let mut display = started.display;
+                let _ = display.stop_media_stream().await;
+                let _ = ready_tx.send(Err("已取消连接".into()));
+                return;
+            }
             let _ = ready_tx.send(Ok(started.name.clone()));
             if let Err(err) =
                 pump_session(started, on_frame, on_event.clone(), input_rx, stop).await
@@ -153,22 +171,42 @@ struct StartedSession {
     display: DisplayServiceClient<Box<dyn idevice::ReadWrite>>,
     video_udp: idevice::tcp::handle::UdpSocketHandle,
     audio_udp: idevice::tcp::handle::UdpSocketHandle,
-    hid: IosHid,
     our_ssrc: u32,
 }
 
-async fn start_media(udid: &str, fallback_name: &str) -> Result<StartedSession> {
+async fn start_media(
+    udid: &str,
+    fallback_name: &str,
+    on_event: &EventCallback,
+    stop: &AtomicBool,
+) -> Result<StartedSession> {
+    if stop.load(Ordering::Relaxed) {
+        bail!("已取消连接");
+    }
+    on_event(IosEvent::Status("正在建立 iPhone 隧道…".into()));
     let provider = usb_provider(udid).await?;
     let mut started = connect_tunnel(&provider).await?;
+    if stop.load(Ordering::Relaxed) {
+        bail!("已取消连接");
+    }
     if !has_display_service(&started.handshake) {
         log::info!("iOS displayservice missing, mounting DDI");
+        on_event(IosEvent::Status("正在挂载开发者镜像（首次较慢）…".into()));
         mount_ddi(&mut started.adapter, &mut started.handshake).await?;
+        if stop.load(Ordering::Relaxed) {
+            bail!("已取消连接");
+        }
+        on_event(IosEvent::Status("正在重新连接 iPhone 隧道…".into()));
         started = connect_tunnel(&provider).await?;
         if !has_display_service(&started.handshake) {
             bail!("已挂载开发者镜像，但仍找不到屏幕流服务。请解锁手机并确认开发者模式已开启。");
         }
     }
 
+    if stop.load(Ordering::Relaxed) {
+        bail!("已取消连接");
+    }
+    on_event(IosEvent::Status("正在启动 iPhone 画面流…".into()));
     let mut display = DisplayServiceClient::connect_rsd(&mut started.adapter, &mut started.handshake)
         .await
         .map_err(|err| anyhow!("无法连接屏幕流服务: {err}"))?;
@@ -232,11 +270,6 @@ async fn start_media(udid: &str, fallback_name: &str) -> Result<StartedSession> 
         .await
         .map_err(|err| anyhow!(pretty_ios_error(&format!("无法启动视频流: {err}"))))?;
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let hid_client = IndigoHidClient::connect_rsd(&mut started.adapter, &mut started.handshake)
-        .await
-        .map_err(|err| anyhow!("无法连接 HID 控制: {err}"))?;
-
     Ok(StartedSession {
         name: fallback_name.to_string(),
         adapter: started.adapter,
@@ -244,7 +277,6 @@ async fn start_media(udid: &str, fallback_name: &str) -> Result<StartedSession> 
         display,
         video_udp,
         audio_udp,
-        hid: IosHid::new(hid_client),
         our_ssrc,
     })
 }
@@ -334,46 +366,54 @@ fn coalesce_ios_inputs(batch: Vec<InputEvent>) -> Vec<InputEvent> {
     out
 }
 
+async fn connect_hid_delayed(
+    mut adapter: AdapterHandle,
+    mut handshake: RsdHandshake,
+    stop: Arc<AtomicBool>,
+) -> (
+    AdapterHandle,
+    RsdHandshake,
+    Result<IndigoHidClient<Box<dyn idevice::ReadWrite>>, String>,
+) {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        if stop.load(Ordering::Relaxed) {
+            return (adapter, handshake, Err("已取消连接".into()));
+        }
+        match IndigoHidClient::connect_rsd(&mut adapter, &mut handshake).await {
+            Ok(client) => return (adapter, handshake, Ok(client)),
+            Err(err) => {
+                last_err = format!("无法连接 HID 控制: {err}");
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        }
+    }
+    (adapter, handshake, Err(last_err))
+}
+
 async fn pump_session(
     mut started: StartedSession,
     on_frame: FrameCallback,
     on_event: EventCallback,
-    mut hid_rx: tokio_mpsc::UnboundedReceiver<InputEvent>,
+    hid_rx: tokio_mpsc::UnboundedReceiver<InputEvent>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     // Share latest frame dimensions with the independent HID task so HID sleeps never block video UDP.
     let frame_size = Arc::new(AtomicU64::new(0));
     let decoded_frames = Arc::new(AtomicU32::new(0));
 
-    let hid_stop = stop.clone();
-    let hid_frame_size = frame_size.clone();
-    let hid_event = on_event.clone();
-    let mut hid = started.hid;
-    let hid_task = tokio::spawn(async move {
-        while !hid_stop.load(Ordering::Relaxed) {
-            let Some(first) = hid_rx.recv().await else {
-                break;
-            };
-            let mut batch = vec![first];
-            while let Ok(ev) = hid_rx.try_recv() {
-                batch.push(ev);
-            }
-            let packed = hid_frame_size.load(Ordering::Relaxed);
-            if packed != 0 {
-                hid.set_frame_size((packed >> 32) as u32, (packed & 0xffff_ffff) as u32);
-            }
-            for event in coalesce_ios_inputs(batch) {
-                if hid_stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                match hid.handle(event).await {
-                    Ok(Some(msg)) => hid_event(IosEvent::Status(msg)),
-                    Ok(None) => {}
-                    Err(err) => hid_event(IosEvent::Error(err.to_string())),
-                }
-            }
-        }
-    });
+    // Connect HID concurrently with video UDP reception so the 300ms+ HID delay never stalls the first frame.
+    let mut hid_connect = Some(Box::pin(connect_hid_delayed(
+        started.adapter,
+        started.handshake,
+        stop.clone(),
+    )));
+    let mut kept_tunnel: Option<(AdapterHandle, RsdHandshake)> = None;
+    let mut pending_hid_rx = Some(hid_rx);
+    let mut hid_task: Option<tokio::task::JoinHandle<()>> = None;
 
     let mut depacketizer = HevcDepacketizer::new();
     let cb_frame_size = frame_size.clone();
@@ -450,9 +490,60 @@ async fn pump_session(
                     }
                     Err(err) => {
                         stop.store(true, Ordering::Relaxed);
-                        hid_task.abort();
+                        if let Some(task) = hid_task.take() {
+                            task.abort();
+                        }
                         drop(decoder);
                         bail!("视频流中断: {err}");
+                    }
+                }
+            }
+            (adapter, handshake, hid_res) = async {
+                hid_connect.as_mut().unwrap().await
+            }, if hid_connect.is_some() => {
+                hid_connect = None;
+                kept_tunnel = Some((adapter, handshake));
+                match hid_res {
+                    Ok(hid_client) => {
+                        if let Some(mut hid_rx) = pending_hid_rx.take() {
+                            let hid_stop = stop.clone();
+                            let hid_frame_size = frame_size.clone();
+                            let hid_event = on_event.clone();
+                            let mut hid = IosHid::new(hid_client);
+                            hid_task = Some(tokio::spawn(async move {
+                                while !hid_stop.load(Ordering::Relaxed) {
+                                    let Some(first) = hid_rx.recv().await else {
+                                        break;
+                                    };
+                                    let mut batch = vec![first];
+                                    while let Ok(ev) = hid_rx.try_recv() {
+                                        batch.push(ev);
+                                    }
+                                    let packed = hid_frame_size.load(Ordering::Relaxed);
+                                    if packed != 0 {
+                                        hid.set_frame_size(
+                                            (packed >> 32) as u32,
+                                            (packed & 0xffff_ffff) as u32,
+                                        );
+                                    }
+                                    for event in coalesce_ios_inputs(batch) {
+                                        if hid_stop.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        match hid.handle(event).await {
+                                            Ok(Some(msg)) => hid_event(IosEvent::Status(msg)),
+                                            Ok(None) => {}
+                                            Err(err) => hid_event(IosEvent::Error(err.to_string())),
+                                        }
+                                    }
+                                }
+                            }));
+                        }
+                    }
+                    Err(err) => {
+                        if !stop.load(Ordering::Relaxed) {
+                            on_event(IosEvent::Error(err));
+                        }
                     }
                 }
             }
@@ -468,7 +559,9 @@ async fn pump_session(
                 let frames = decoded_frames.load(Ordering::Relaxed);
                 if started_at.elapsed() > Duration::from_secs(12) && frames == 0 {
                     stop.store(true, Ordering::Relaxed);
-                    hid_task.abort();
+                    if let Some(task) = hid_task.take() {
+                        task.abort();
+                    }
                     drop(decoder);
                     bail!("等待 iOS 画面超时。请解锁手机，并退出正在使用相机或麦克风的 App。");
                 }
@@ -504,11 +597,13 @@ async fn pump_session(
     }
 
     stop.store(true, Ordering::Relaxed);
-    hid_task.abort();
+    if let Some(task) = hid_task.take() {
+        task.abort();
+    }
     drop(decoder);
     let _ = started.display.stop_media_stream().await;
-    let _ = started.adapter;
-    let _ = started.handshake;
+    drop(hid_connect);
+    drop(kept_tunnel);
     Ok(())
 }
 

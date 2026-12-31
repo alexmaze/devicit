@@ -49,7 +49,11 @@ pub(super) fn connect_android_once(
     events: Arc<Mutex<Vec<UiEvent>>>,
     wake_tx: SyncSender<()>,
     worker_tx: Sender<WorkerMsg>,
+    cancel: &AtomicBool,
 ) -> Result<AndroidSession> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("已取消连接");
+    }
     let scid: u32 = rand_scid();
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -63,6 +67,14 @@ pub(super) fn connect_android_once(
             &format!("tcp:{port}"),
         ],
     )?;
+    if cancel.load(Ordering::Relaxed) {
+        let _ = adb::run_adb(
+            adb_path,
+            Some(serial),
+            &["reverse", "--remove", &format!("localabstract:{socket_name}")],
+        );
+        bail!("已取消连接");
+    }
 
     let mut args = vec![
         "shell".to_string(),
@@ -97,13 +109,22 @@ pub(super) fn connect_android_once(
     drain_child_logs(&mut child);
 
     listener.set_nonblocking(true)?;
-    let video = accept_timeout(&listener, Duration::from_secs(8)).inspect_err(|_| {
+    let cleanup_reverse = || {
+        let _ = adb::run_adb(
+            adb_path,
+            Some(serial),
+            &["reverse", "--remove", &format!("localabstract:{socket_name}")],
+        );
+    };
+    let video = accept_timeout(&listener, Duration::from_secs(8), cancel).inspect_err(|_| {
         let _ = child.kill();
         let _ = child.wait();
+        cleanup_reverse();
     })?;
-    let control = accept_timeout(&listener, Duration::from_secs(8)).inspect_err(|_| {
+    let control = accept_timeout(&listener, Duration::from_secs(8), cancel).inspect_err(|_| {
         let _ = child.kill();
         let _ = child.wait();
+        cleanup_reverse();
     })?;
     video.set_nodelay(true)?;
     control.set_nodelay(true)?;
@@ -339,9 +360,16 @@ fn rand_scid() -> u32 {
     n & 0x7fff_ffff
 }
 
-fn accept_timeout(listener: &TcpListener, timeout: Duration) -> Result<TcpStream> {
+fn accept_timeout(
+    listener: &TcpListener,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<TcpStream> {
     let start = Instant::now();
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("已取消连接");
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false)?;
@@ -351,7 +379,7 @@ fn accept_timeout(listener: &TcpListener, timeout: Duration) -> Result<TcpStream
                 if start.elapsed() > timeout {
                     bail!("等待设备连接超时");
                 }
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(5));
             }
             Err(e) => return Err(e.into()),
         }

@@ -37,17 +37,22 @@ pub struct HarmonySession {
     thread: Option<JoinHandle<()>>,
 }
 
+pub type StatusCallback = Arc<dyn Fn(String) + Send + Sync>;
+
 impl HarmonySession {
     pub fn start(
         hdc: &Path,
         serial: &str,
         fallback_name: String,
         quality: crate::prefs::QualityPreset,
+        quality_switch: bool,
+        on_status: StatusCallback,
+        cancel: Arc<AtomicBool>,
     ) -> Result<Self> {
         let (event_tx, event_rx) = mpsc::channel();
         let (input_tx, input_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = cancel;
         let grpc_port = Arc::new(AtomicU16::new(0));
         let stop_thread = stop.clone();
         let port_thread = grpc_port.clone();
@@ -59,6 +64,8 @@ impl HarmonySession {
                 serial_owned,
                 fallback_name,
                 quality,
+                quality_switch,
+                on_status,
                 event_tx,
                 input_rx,
                 ready_tx,
@@ -67,28 +74,39 @@ impl HarmonySession {
             ));
         });
 
-        match ready_rx.recv_timeout(Duration::from_secs(40)) {
-            Ok(Ok(name)) => Ok(Self {
-                name,
-                events: Some(event_rx),
-                input_tx: Some(input_tx),
-                grpc_port,
-                stop,
-                thread: Some(thread),
-            }),
-            Ok(Err(err)) => {
-                stop.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            if stop.load(Ordering::Relaxed) {
                 drop(input_tx);
-                let _ = thread.join();
-                Err(anyhow!(err))
+                bail!("已取消连接");
             }
-            Err(RecvTimeoutError::Timeout) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 stop.store(true, Ordering::Relaxed);
                 drop(input_tx);
                 bail!("启动 HarmonyOS 投屏超时");
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                bail!("HarmonyOS 投屏线程已退出");
+            match ready_rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(Ok(name)) => {
+                    return Ok(Self {
+                        name,
+                        events: Some(event_rx),
+                        input_tx: Some(input_tx),
+                        grpc_port,
+                        stop,
+                        thread: Some(thread),
+                    });
+                }
+                Ok(Err(err)) => {
+                    stop.store(true, Ordering::Relaxed);
+                    drop(input_tx);
+                    let _ = thread.join();
+                    return Err(anyhow!(err));
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    bail!("HarmonyOS 投屏线程已退出");
+                }
             }
         }
     }
@@ -162,14 +180,31 @@ async fn run_session(
     serial: String,
     fallback_name: String,
     quality: crate::prefs::QualityPreset,
+    quality_switch: bool,
+    on_status: StatusCallback,
     events: Sender<HarmonyEvent>,
     input_rx: Receiver<InputEvent>,
     ready_tx: Sender<Result<String, String>>,
     grpc_port_slot: Arc<AtomicU16>,
     stop: Arc<AtomicBool>,
 ) {
-    match start_capture(&hdc_path, &serial, &fallback_name, quality).await {
+    match start_capture(
+        &hdc_path,
+        &serial,
+        &fallback_name,
+        quality,
+        quality_switch,
+        &on_status,
+        &stop,
+    )
+    .await
+    {
         Ok(started) => {
+            if stop.load(Ordering::Relaxed) {
+                cleanup(&hdc_path, &serial);
+                let _ = ready_tx.send(Err("已取消连接".into()));
+                return;
+            }
             grpc_port_slot.store(started.grpc_port, Ordering::Relaxed);
             let _ = ready_tx.send(Ok(started.name.clone()));
             if let Err(err) = pump_session(started, events.clone(), input_rx, stop, &hdc_path, &serial)
@@ -194,25 +229,45 @@ async fn start_capture(
     serial: &str,
     fallback_name: &str,
     quality: crate::prefs::QualityPreset,
+    quality_switch: bool,
+    on_status: &StatusCallback,
+    stop: &AtomicBool,
 ) -> Result<Started> {
+    if stop.load(Ordering::Relaxed) {
+        bail!("已取消连接");
+    }
+    on_status("正在准备 HarmonyOS 组件…".into());
     harmony::extract_assets()?;
-    harmony::wakeup(hdc_path, serial);
+    if !quality_switch {
+        harmony::wakeup(hdc_path, serial);
+    }
     let version = harmony::uitest_version(hdc_path, serial)?;
     if harmony::cmp_version(&version, "4.1.4.6") < 0 {
         bail!("系统 uitest {version} 过低，请升级 HarmonyOS NEXT");
     }
+    if stop.load(Ordering::Relaxed) {
+        bail!("已取消连接");
+    }
     let unix = harmony::uses_unix_socket(&version);
     harmony::push_agent(hdc_path, serial, &version)?;
-    start_uitest(hdc_path, serial).await?;
+    on_status("正在启动 HarmonyOS 控制通道…".into());
+    start_uitest(hdc_path, serial, stop).await?;
     let params = CaptureParams::from_quality(quality);
     let mut last_err = anyhow!("无法启动投屏扩展");
     for server in harmony::server_candidates_for(serial, &version) {
-        match start_with_server(hdc_path, serial, fallback_name, unix, params, server).await {
+        if stop.load(Ordering::Relaxed) {
+            bail!("已取消连接");
+        }
+        on_status("正在启动 HarmonyOS 投屏服务…".into());
+        match start_with_server(hdc_path, serial, fallback_name, unix, params, server, stop).await {
             Ok(started) => {
                 harmony::remember_working_server(serial, server);
                 return Ok(started);
             }
             Err(err) => {
+                if stop.load(Ordering::Relaxed) {
+                    bail!("已取消连接");
+                }
                 log::warn!("harmony server {server} failed: {err}");
                 last_err = err;
                 let _ = hdc::shell(hdc_path, serial, "pidof uitest");
@@ -224,11 +279,14 @@ async fn start_capture(
     Err(last_err)
 }
 
-async fn start_uitest(hdc_path: &Path, serial: &str) -> Result<()> {
+async fn start_uitest(hdc_path: &Path, serial: &str, stop: &AtomicBool) -> Result<()> {
     let _ = hdc::shell_args(hdc_path, serial, &["uitest", "start-daemon", "singleness"]);
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut poll_ms = 50u64;
     while Instant::now() < deadline {
+        if stop.load(Ordering::Relaxed) {
+            bail!("已取消连接");
+        }
         let out = hdc::shell(
             hdc_path,
             serial,
@@ -251,7 +309,11 @@ async fn start_with_server(
     unix: bool,
     params: CaptureParams,
     server: &'static str,
+    stop: &AtomicBool,
 ) -> Result<Started> {
+    if stop.load(Ordering::Relaxed) {
+        bail!("已取消连接");
+    }
     harmony::push_server(hdc_path, serial, server)?;
     let args = params.daemon_args(unix);
     let mut daemon_args = vec![
@@ -269,6 +331,9 @@ async fn start_with_server(
         let mut ready = false;
         let mut poll_ms = 50u64;
         while Instant::now() < deadline {
+            if stop.load(Ordering::Relaxed) {
+                bail!("已取消连接");
+            }
             let sockets = hdc::shell(
                 hdc_path,
                 serial,
@@ -324,10 +389,14 @@ async fn start_with_server(
     let screen = harmony::screen_size(hdc_path, serial);
     let input = HarmonyInput::connect(hdc_path, serial, uitest_port, screen)?;
 
-    let name = hdc::param(hdc_path, serial, "const.product.name")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback_name.to_string());
+    let name = if !fallback_name.is_empty() && fallback_name != "HarmonyOS 设备" {
+        fallback_name.to_string()
+    } else {
+        hdc::param(hdc_path, serial, "const.product.name")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback_name.to_string())
+    };
 
     Ok(Started {
         name,
@@ -869,6 +938,9 @@ mod tests {
             serial,
             "HarmonyOS".into(),
             crate::prefs::QualityPreset::Balanced,
+            false,
+            Arc::new(|_| {}),
+            Arc::new(AtomicBool::new(false)),
         )
         .expect("start");
         let mut decoder = crate::decoder::Decoder::new();

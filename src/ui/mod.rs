@@ -13,9 +13,9 @@ use gpui::{
     App, Bounds, Context, DevicePixels, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render,
-    ScrollEvent, SharedString, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowControlArea, WindowOptions, actions, div, point, prelude::*, px, relative, rgba, size,
-    svg,
+    ScrollEvent, SharedString, Styled, Subscription, TitlebarOptions, Transformation, Window,
+    WindowBounds, WindowControlArea, WindowOptions, actions, div, point, prelude::*, px, radians,
+    relative, rgba, size, svg,
 };
 use objc2_app_kit::NSCursor;
 
@@ -216,6 +216,13 @@ struct ToastMsg {
     created: Instant,
 }
 
+struct ConnectingUiState {
+    name: String,
+    platform: Platform,
+    stage: String,
+    started: Instant,
+}
+
 struct DevicePane {
     platform: Platform,
     device_name: String,
@@ -367,6 +374,7 @@ struct DevicitApp {
     fast_tick: Arc<AtomicBool>,
     pending_geom_save: Option<Instant>,
     devices: Vec<MirrorDevice>,
+    connecting: HashMap<String, ConnectingUiState>,
     panes: HashMap<String, DevicePane>,
     visible_serials: Vec<String>,
     layout_serials: Vec<String>,
@@ -453,6 +461,7 @@ impl DevicitApp {
             fast_tick,
             pending_geom_save: None,
             devices: Vec::new(),
+            connecting: HashMap::new(),
             panes: HashMap::new(),
             visible_serials: Vec::new(),
             layout_serials: Vec::new(),
@@ -494,9 +503,41 @@ impl DevicitApp {
                 d.can_mirror()
                     && !self.visible_serials.iter().any(|s| s == &d.serial)
                     && !self.panes.contains_key(&d.serial)
+                    && !self.connecting.contains_key(&d.serial)
             })
             .cloned()
             .collect()
+    }
+
+    fn primary_connecting(&self) -> Option<(&String, &ConnectingUiState)> {
+        self.connecting
+            .iter()
+            .min_by_key(|(_, state)| state.started)
+    }
+
+    fn spinner_angle(&self) -> f32 {
+        let elapsed = self
+            .primary_connecting()
+            .map(|(_, s)| s.started.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
+        (elapsed * std::f32::consts::TAU * 1.15) % std::f32::consts::TAU
+    }
+
+    fn format_connecting_stage(state: &ConnectingUiState) -> String {
+        let secs = state.started.elapsed().as_secs();
+        if secs >= 2 {
+            format!("{} ({secs}s)", state.stage)
+        } else {
+            state.stage.clone()
+        }
+    }
+
+    fn default_connecting_stage(platform: Platform) -> String {
+        match platform {
+            Platform::Android => "正在连接 Android…".into(),
+            Platform::Ios => "正在连接 iPhone…".into(),
+            Platform::Harmony => "正在连接 HarmonyOS…".into(),
+        }
     }
 
     fn pane_has_frame(&self, serial: &str) -> bool {
@@ -739,21 +780,60 @@ impl DevicitApp {
                         self.add_picker_open = false;
                     }
                 }
+                UiEvent::Connecting {
+                    serial,
+                    name,
+                    platform,
+                    stage,
+                } => {
+                    self.error.clear();
+                    self.status = stage.clone();
+                    if self.layout_serials.iter().any(|s| s == &serial) {
+                        if let Some(pane) = self.panes.get_mut(&serial) {
+                            pane.status = stage;
+                        }
+                    } else if let Some(entry) = self.connecting.get_mut(&serial) {
+                        entry.name = name;
+                        entry.platform = platform;
+                        entry.stage = stage;
+                    } else {
+                        self.connecting.insert(
+                            serial,
+                            ConnectingUiState {
+                                name,
+                                platform,
+                                stage,
+                                started: Instant::now(),
+                            },
+                        );
+                    }
+                }
                 UiEvent::Status { serial, message } => {
                     self.status = message.clone();
+                    let is_connecting_serial = serial
+                        .as_ref()
+                        .map(|s| self.connecting.contains_key(s))
+                        .unwrap_or(false);
                     if let Some(serial) = serial.as_ref() {
+                        if let Some(entry) = self.connecting.get_mut(serial) {
+                            entry.stage = message.clone();
+                        }
                         if let Some(pane) = self.panes.get_mut(serial) {
                             pane.status = message.clone();
                         }
                     }
-                    if !self.visible_serials.is_empty()
+                    if !self.layout_serials.is_empty()
+                        && !is_connecting_serial
                         && !message.is_empty()
                         && message != "已连接"
                     {
                         self.show_toast(message, false);
                     }
                 }
-                UiEvent::Error { serial: _, message } => {
+                UiEvent::Error { serial, message } => {
+                    if let Some(serial) = serial.as_ref() {
+                        self.connecting.remove(serial);
+                    }
                     self.error = message.clone();
                     self.status = message.clone();
                     self.show_toast(message, true);
@@ -764,8 +844,32 @@ impl DevicitApp {
                     platform,
                 } => {
                     self.error.clear();
-                    self.status = "已连接".into();
-                    self.ensure_pane(serial, name, platform, cx);
+                    self.ensure_pane(serial.clone(), name.clone(), platform, cx);
+                    if self.pane_has_frame(&serial) {
+                        self.connecting.remove(&serial);
+                        self.status = "已连接".into();
+                    } else {
+                        let waiting = "已连接，等待画面…".to_string();
+                        self.status = waiting.clone();
+                        if let Some(pane) = self.panes.get_mut(&serial) {
+                            pane.status = waiting.clone();
+                        }
+                        if let Some(entry) = self.connecting.get_mut(&serial) {
+                            entry.name = name;
+                            entry.platform = platform;
+                            entry.stage = waiting;
+                        } else {
+                            self.connecting.insert(
+                                serial,
+                                ConnectingUiState {
+                                    name,
+                                    platform,
+                                    stage: waiting,
+                                    started: Instant::now(),
+                                },
+                            );
+                        }
+                    }
                 }
                 UiEvent::Disconnected { serial, reason } => {
                     if reason == "正在切换清晰度" {
@@ -773,12 +877,17 @@ impl DevicitApp {
                             pane.surface_view.update(cx, |v, cx| v.clear_frame(cx));
                             pane.status = reason;
                         }
-                    } else if self.closing_serials.contains(&serial) {
-                        if let Some(pane) = self.panes.get_mut(&serial) {
-                            pane.status = reason;
-                        }
                     } else {
-                        self.begin_close_pane(&serial, reason);
+                        self.connecting.remove(&serial);
+                        if self.closing_serials.contains(&serial) {
+                            if let Some(pane) = self.panes.get_mut(&serial) {
+                                pane.status = reason;
+                            }
+                        } else if self.panes.contains_key(&serial) {
+                            self.begin_close_pane(&serial, reason);
+                        } else if self.layout_serials.is_empty() && self.connecting.is_empty() {
+                            self.status = reason;
+                        }
                     }
                 }
                 UiEvent::Fps { serial, fps } => {
@@ -852,6 +961,10 @@ impl DevicitApp {
                         dirty = true;
                     }
                     if width > 0 && height > 0 {
+                        if self.connecting.remove(serial).is_some() {
+                            pane.status = "已连接".into();
+                            dirty = true;
+                        }
                         let orientation_changed = prev_w > 0
                             && prev_h > 0
                             && ((width > height) != (prev_w > prev_h));
@@ -920,7 +1033,16 @@ impl DevicitApp {
             dirty = true;
         }
 
+        let connecting_active = !self.connecting.is_empty();
+        if connecting_active {
+            dirty = true;
+        } else if !self.layout_serials.is_empty() && self.status == "已连接，等待画面…" {
+            self.status = "已连接".into();
+            dirty = true;
+        }
+
         let want_fast = any_animating
+            || connecting_active
             || self.vol_hold.is_some()
             || self.layout_request.is_some()
             || self.pending_layout.is_some()
@@ -952,9 +1074,44 @@ impl DevicitApp {
         }
     }
 
-    fn start_device(&mut self, serial: String) {
+    fn start_device(&mut self, serial: String, cx: &mut Context<Self>) {
         self.add_picker_open = false;
+        if self.connecting.contains_key(&serial) || self.panes.contains_key(&serial) {
+            return;
+        }
+        let (name, platform) = self
+            .devices
+            .iter()
+            .find(|d| d.serial == serial)
+            .map(|d| (d.name.clone(), d.platform))
+            .unwrap_or_else(|| (serial.clone(), Platform::Android));
+        let stage = Self::default_connecting_stage(platform);
+        self.error.clear();
+        self.status = stage.clone();
+        self.connecting.insert(
+            serial.clone(),
+            ConnectingUiState {
+                name,
+                platform,
+                stage,
+                started: Instant::now(),
+            },
+        );
+        self.fast_tick.store(true, Ordering::Relaxed);
         self.send(CommandMsg::Start(serial));
+        cx.notify();
+    }
+
+    fn cancel_connecting(&mut self, serial: &str, cx: &mut Context<Self>) {
+        self.connecting.remove(serial);
+        if self.panes.contains_key(serial) && !self.layout_serials.iter().any(|s| s == serial) {
+            self.remove_pane_immediately(serial);
+        }
+        if self.layout_serials.is_empty() && self.connecting.is_empty() {
+            self.status = "已取消连接".into();
+        }
+        self.send(CommandMsg::Stop(serial.to_string()));
+        cx.notify();
     }
 
     fn chrome_height_for(&self, serials: &[String]) -> f32 {
@@ -1675,18 +1832,26 @@ impl Render for DevicitApp {
 impl DevicitApp {
     fn titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let recording = self.panes.values().any(|p| p.recording);
-        let connected = !self.layout_serials.is_empty() || !self.panes.is_empty();
+        let connected = !self.layout_serials.is_empty();
+        let connecting = !self.connecting.is_empty();
         let show_plus = !self.hidden_ready_devices().is_empty();
         let dot_color = if recording {
             theme::danger_solid()
         } else if connected {
             theme::success()
+        } else if connecting {
+            theme::accent()
         } else if !self.error.is_empty() {
             theme::warning()
         } else {
             theme::text_muted()
         };
 
+        let connecting_pill = if connected {
+            self.titlebar_connecting_pill(cx)
+        } else {
+            None
+        };
         let update_pill = self.titlebar_update_pill(cx);
 
         div()
@@ -1730,6 +1895,7 @@ impl DevicitApp {
                             .child("Devicit"),
                     ),
             )
+            .when_some(connecting_pill, |el, pill| el.child(pill))
             .when_some(update_pill, |el, pill| el.child(pill))
             .when(show_plus, |el| {
                 el.child(
@@ -1760,6 +1926,69 @@ impl DevicitApp {
                         ),
                 )
             })
+    }
+
+    fn titlebar_connecting_pill(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (serial, state) = self.primary_connecting()?;
+        let serial_cancel = serial.clone();
+        let stage_tip = Self::format_connecting_stage(state);
+        let label = if self.connecting.len() > 1 {
+            format!("正在连接 {} 台设备…", self.connecting.len())
+        } else {
+            format!("连接 {}…", state.name)
+        };
+        let angle = self.spinner_angle();
+
+        let pill = div()
+            .id("titlebar-connecting-pill")
+            .h(px(22.))
+            .pl(px(8.))
+            .pr(px(4.))
+            .flex_shrink_0()
+            .rounded(px(99.))
+            .bg(theme::accent_soft())
+            .border_1()
+            .border_color(theme::accent_border())
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::accent())
+            .tooltip(Tooltip::build(stage_tip, None))
+            .child(
+                svg()
+                    .data(icons::LOADER)
+                    .size(px(12.))
+                    .flex_shrink_0()
+                    .text_color(theme::accent())
+                    .with_transformation(Transformation::rotate(radians(angle))),
+            )
+            .child(div().max_w(px(130.)).truncate().child(label))
+            .child(
+                div()
+                    .id("titlebar-connecting-cancel")
+                    .w(px(16.))
+                    .h(px(16.))
+                    .rounded(px(99.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .tooltip(Tooltip::build("取消连接", None))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cancel_connecting(&serial_cancel, cx);
+                    }))
+                    .child(
+                        svg()
+                            .data(icons::CLOSE)
+                            .size(px(9.5))
+                            .text_color(theme::accent()),
+                    ),
+            );
+
+        Some(pill.into_any_element())
     }
 
     fn titlebar_update_pill(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -2476,8 +2705,7 @@ impl DevicitApp {
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::bg_hover()))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.start_device(serial.clone());
-                        cx.notify();
+                        this.start_device(serial.clone(), cx);
                     }))
                     .child(
                         div()
@@ -3346,10 +3574,33 @@ impl DevicitApp {
         let missing_adb = self.error.contains("adb");
         let missing_hdc = self.error.contains("hdc");
         let has_devices = !self.devices.is_empty();
+        let active_connecting = self.primary_connecting();
+        let is_connecting = active_connecting.is_some();
+        let spinner_angle = self.spinner_angle();
         let mut device_cards = Vec::with_capacity(self.devices.len());
         for d in &self.devices {
-            device_cards.push(self.device_card(d, cx));
+            device_cards.push(self.device_card(d, spinner_angle, cx));
         }
+
+        let heading = if let Some((_, state)) = active_connecting {
+            if self.connecting.len() > 1 {
+                format!("正在连接 {} 台设备…", self.connecting.len())
+            } else {
+                format!("正在连接 {}", state.name)
+            }
+        } else if has_devices {
+            "选择要投屏的设备".to_string()
+        } else {
+            "等待连接 Android、iPhone 或 HarmonyOS".to_string()
+        };
+
+        let subheading = if let Some((_, state)) = active_connecting {
+            Self::format_connecting_stage(state)
+        } else if has_devices {
+            "点击下方 USB 设备开始投屏".to_string()
+        } else {
+            "Android 请开启 USB 调试；iPhone 请信任电脑并打开开发者模式；HarmonyOS 请开启 USB 调试并信任电脑".to_string()
+        };
 
         div()
             .flex_1()
@@ -3374,19 +3625,36 @@ impl DevicitApp {
                             .w(px(52.))
                             .h(px(52.))
                             .rounded(px(14.))
-                            .bg(theme::bg_surface())
+                            .bg(if is_connecting {
+                                theme::accent_soft()
+                            } else {
+                                theme::bg_surface()
+                            })
                             .border_1()
-                            .border_color(theme::border_default())
+                            .border_color(if is_connecting {
+                                theme::accent_border()
+                            } else {
+                                theme::border_default()
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(theme::text_secondary())
-                            .child(
+                            .child(if is_connecting {
+                                svg()
+                                    .data(icons::LOADER)
+                                    .size(px(22.))
+                                    .text_color(theme::accent())
+                                    .with_transformation(Transformation::rotate(radians(
+                                        spinner_angle,
+                                    )))
+                                    .into_any_element()
+                            } else {
                                 svg()
                                     .data(icons::SMARTPHONE)
                                     .size(px(24.))
-                                    .text_color(theme::text_secondary()),
-                            ),
+                                    .text_color(theme::text_secondary())
+                                    .into_any_element()
+                            }),
                     )
                     .child(
                         div()
@@ -3399,22 +3667,18 @@ impl DevicitApp {
                                     .text_size(px(15.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::text_primary())
-                                    .child(if has_devices {
-                                        "选择要投屏的设备"
-                                    } else {
-                                        "等待连接 Android、iPhone 或 HarmonyOS"
-                                    }),
+                                    .child(heading),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
-                                    .text_color(theme::text_secondary())
-                                    .text_center()
-                                    .child(if has_devices {
-                                        "点击下方 USB 设备开始投屏"
+                                    .text_color(if is_connecting {
+                                        theme::accent()
                                     } else {
-                                        "Android 请开启 USB 调试；iPhone 请信任电脑并打开开发者模式；HarmonyOS 请开启 USB 调试并信任电脑"
-                                    }),
+                                        theme::text_secondary()
+                                    })
+                                    .text_center()
+                                    .child(subheading),
                             ),
                     )
                     .when(!self.error.is_empty(), |el| {
@@ -3493,11 +3757,21 @@ impl DevicitApp {
             )
     }
 
-    fn device_card(&self, d: &MirrorDevice, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn device_card(
+        &self,
+        d: &MirrorDevice,
+        spinner_angle: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let serial = d.serial.clone();
-        let can = d.can_mirror();
-        let badge_text = d.badge();
-        let (badge_bg, badge_fg) = if !d.usb {
+        let serial_cancel = d.serial.clone();
+        let connecting_state = self.connecting.get(&d.serial);
+        let is_connecting = connecting_state.is_some();
+        let can = d.can_mirror() && !is_connecting;
+        let badge_text = if is_connecting { "连接中" } else { d.badge() };
+        let (badge_bg, badge_fg) = if is_connecting {
+            (theme::accent_soft(), theme::accent())
+        } else if !d.usb {
             (theme::bg_elevated(), theme::text_muted())
         } else {
             match d.state {
@@ -3509,15 +3783,31 @@ impl DevicitApp {
             }
         };
 
+        let detail_text = if let Some(state) = connecting_state {
+            Self::format_connecting_stage(state)
+        } else if d.can_mirror() {
+            d.detail.clone()
+        } else {
+            d.reason.clone()
+        };
+
         div()
             .id(SharedString::from(format!("dev-{}", serial)))
             .w_full()
             .px(px(12.))
             .py(px(10.))
             .rounded(px(10.))
-            .bg(theme::bg_surface())
+            .bg(if is_connecting {
+                theme::bg_elevated()
+            } else {
+                theme::bg_surface()
+            })
             .border_1()
-            .border_color(theme::border_default())
+            .border_color(if is_connecting {
+                theme::accent_border()
+            } else {
+                theme::border_default()
+            })
             .flex()
             .items_center()
             .gap(px(10.))
@@ -3528,28 +3818,39 @@ impl DevicitApp {
                             .border_color(theme::border_strong())
                     })
                     .active(|s| s.bg(theme::bg_active()))
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.start_device(serial.clone());
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_device(serial.clone(), cx);
                     }))
             })
-            .when(!can, |el| el.opacity(0.65))
+            .when(!d.can_mirror() && !is_connecting, |el| el.opacity(0.65))
             .child(
                 div()
                     .w(px(32.))
                     .h(px(32.))
                     .flex_shrink_0()
                     .rounded(px(8.))
-                    .bg(theme::bg_elevated())
+                    .bg(if is_connecting {
+                        theme::accent_soft()
+                    } else {
+                        theme::bg_elevated()
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(theme::text_secondary())
-                    .child(
+                    .child(if is_connecting {
+                        svg()
+                            .data(icons::LOADER)
+                            .size(px(16.))
+                            .text_color(theme::accent())
+                            .with_transformation(Transformation::rotate(radians(spinner_angle)))
+                            .into_any_element()
+                    } else {
                         svg()
                             .data(icons::SMARTPHONE)
                             .size(px(16.))
-                            .text_color(theme::text_secondary()),
-                    ),
+                            .text_color(theme::text_secondary())
+                            .into_any_element()
+                    }),
             )
             .child(
                 div()
@@ -3570,12 +3871,12 @@ impl DevicitApp {
                         div()
                             .truncate()
                             .text_size(px(11.))
-                            .text_color(theme::text_muted())
-                            .child(if can {
-                                d.detail.clone()
+                            .text_color(if is_connecting {
+                                theme::accent()
                             } else {
-                                d.reason.clone()
-                            }),
+                                theme::text_muted()
+                            })
+                            .child(detail_text),
                     ),
             )
             .child(
@@ -3589,6 +3890,32 @@ impl DevicitApp {
                     .text_color(badge_fg)
                     .child(badge_text),
             )
+            .when(is_connecting, |el| {
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("cancel-{}", serial_cancel)))
+                        .w(px(22.))
+                        .h(px(22.))
+                        .flex_shrink_0()
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .active(|s| s.bg(theme::bg_active()))
+                        .tooltip(Tooltip::build("取消连接", None))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cancel_connecting(&serial_cancel, cx);
+                        }))
+                        .child(
+                            svg()
+                                .data(icons::CLOSE)
+                                .size(px(11.))
+                                .text_color(theme::text_secondary()),
+                        ),
+                )
+            })
             .when(can, |el| {
                 el.child(
                     svg()
@@ -3830,7 +4157,14 @@ impl DevicitApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_PANE_ASPECT, MIN_PANE_ASPECT, pane_aspect, pane_flex_grow};
+    use std::time::{Duration, Instant};
+
+    use crate::device::Platform;
+
+    use super::{
+        ConnectingUiState, DEFAULT_PANE_ASPECT, DevicitApp, MIN_PANE_ASPECT, pane_aspect,
+        pane_flex_grow,
+    };
 
     #[test]
     fn single_portrait_pane_flex_grow_fills_full_free_space() {
@@ -3852,5 +4186,27 @@ mod tests {
         let expected_ratio = landscape / portrait;
         let actual_ratio = grow_l / grow_p;
         assert!((actual_ratio - expected_ratio).abs() < 1e-5);
+    }
+
+    #[test]
+    fn connecting_stage_shows_elapsed_seconds_after_two_seconds() {
+        let fresh = ConnectingUiState {
+            name: "iPhone".into(),
+            platform: Platform::Ios,
+            stage: "正在连接 iPhone…".into(),
+            started: Instant::now(),
+        };
+        assert_eq!(DevicitApp::format_connecting_stage(&fresh), "正在连接 iPhone…");
+
+        let slow = ConnectingUiState {
+            name: "iPhone".into(),
+            platform: Platform::Ios,
+            stage: "正在挂载开发者镜像（首次较慢）…".into(),
+            started: Instant::now() - Duration::from_secs(4),
+        };
+        assert_eq!(
+            DevicitApp::format_connecting_stage(&slow),
+            "正在挂载开发者镜像（首次较慢）… (4s)"
+        );
     }
 }

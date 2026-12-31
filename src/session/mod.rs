@@ -8,7 +8,7 @@ use std::fs;
 use std::net::Shutdown;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -40,6 +40,12 @@ use self::telemetry::FrameTelemetry;
 #[derive(Clone)]
 pub enum UiEvent {
     Devices(Vec<MirrorDevice>),
+    Connecting {
+        serial: String,
+        name: String,
+        platform: Platform,
+        stage: String,
+    },
     Status {
         serial: Option<String>,
         message: String,
@@ -103,6 +109,30 @@ enum WorkerMsg {
     SessionError { serial: String, message: String },
     SessionEnded { serial: String, reason: String },
     RecordFailed { serial: String, message: String },
+    ConnectFinished {
+        serial: String,
+        generation: u64,
+        quality_switch: bool,
+        result: Result<ConnectedSession, String>,
+    },
+}
+
+struct ConnectingTask {
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    quality_switch: bool,
+}
+
+struct ConnectedSession {
+    session: LiveSession,
+    input: Option<InputSender>,
+    selected_quality: QualityPreset,
+    actual_quality: QualityPreset,
+    stay_awake: Option<bool>,
+    stay_awake_original: Option<String>,
+    display_on: bool,
+    adb: Option<PathBuf>,
+    hdc: Option<PathBuf>,
 }
 
 struct MailboxInner {
@@ -268,7 +298,10 @@ struct Worker {
     hdc: Option<PathBuf>,
     latest_devices: Vec<MirrorDevice>,
     sessions: HashMap<String, LiveSession>,
+    connecting: HashMap<String, ConnectingTask>,
+    next_connect_gen: u64,
     want_serials: HashSet<String>,
+    auto_attempted: HashSet<String>,
     last_record_tick: Instant,
     last_adb_error: Option<String>,
     last_hdc_error: Option<String>,
@@ -426,7 +459,10 @@ impl Worker {
             hdc: None,
             latest_devices: Vec::new(),
             sessions: HashMap::new(),
+            connecting: HashMap::new(),
+            next_connect_gen: 1,
             want_serials: HashSet::new(),
+            auto_attempted: HashSet::new(),
             last_record_tick: Instant::now() - Duration::from_secs(1),
             last_adb_error: None,
             last_hdc_error: None,
@@ -536,6 +572,14 @@ impl Worker {
                 self.finish_record(&serial, false);
                 self.emit_error(Some(serial), format!("录屏写入失败: {message}"));
             }
+            WorkerMsg::ConnectFinished {
+                serial,
+                generation,
+                quality_switch,
+                result,
+            } => {
+                self.handle_connect_finished(serial, generation, quality_switch, result);
+            }
         }
         true
     }
@@ -544,15 +588,19 @@ impl Worker {
         match cmd {
             CommandMsg::Start(serial) => {
                 self.want_serials.insert(serial.clone());
-                if self.sessions.contains_key(&serial) {
+                if self.sessions.contains_key(&serial) || self.connecting.contains_key(&serial) {
                     return;
                 }
-                if let Err(err) = self.start_session(&serial, false) {
+                if let Err(err) = self.begin_connect(&serial, false) {
+                    self.want_serials.remove(&serial);
                     self.emit_error(Some(serial), err.to_string());
                 }
             }
             CommandMsg::Stop(serial) => {
                 self.want_serials.remove(&serial);
+                if self.cancel_connecting(&serial, "已取消连接") {
+                    return;
+                }
                 self.stop_session(&serial, "已断开");
             }
             CommandMsg::SetQuality { serial, preset } => {
@@ -593,8 +641,9 @@ impl Worker {
                     }
                     self.stop_session(&serial, "正在切换清晰度");
                     self.want_serials.insert(serial.clone());
-                    if let Err(err) = self.start_session(&serial, true) {
+                    if let Err(err) = self.begin_connect(&serial, true) {
                         self.replay_display_off.remove(&serial);
+                        self.want_serials.remove(&serial);
                         self.emit_error(Some(serial), err.to_string());
                     }
                 }
@@ -643,36 +692,56 @@ impl Worker {
             }
         }
 
+        let ready_serials: HashSet<&str> = devices
+            .iter()
+            .filter(|d| d.can_mirror())
+            .map(|d| d.serial.as_str())
+            .collect();
+        self.auto_attempted
+            .retain(|serial| ready_serials.contains(serial.as_str()));
+
         let live: Vec<String> = self.sessions.keys().cloned().collect();
         for serial in live {
-            let still_ready = devices.iter().any(|d| d.serial == serial && d.can_mirror());
-            if !still_ready {
+            if !ready_serials.contains(serial.as_str()) {
                 self.want_serials.remove(&serial);
                 self.stop_session(&serial, "设备已断开");
+            }
+        }
+
+        let in_flight: Vec<String> = self.connecting.keys().cloned().collect();
+        for serial in in_flight {
+            if !ready_serials.contains(serial.as_str()) {
+                self.want_serials.remove(&serial);
+                self.cancel_connecting(&serial, "设备已断开");
             }
         }
 
         let pending: Vec<String> = self
             .want_serials
             .iter()
-            .filter(|serial| !self.sessions.contains_key(*serial))
+            .filter(|serial| {
+                !self.sessions.contains_key(*serial) && !self.connecting.contains_key(*serial)
+            })
             .cloned()
             .collect();
         for serial in pending {
-            if devices.iter().any(|d| d.serial == serial && d.can_mirror()) {
-                if let Err(err) = self.start_session(&serial, false) {
+            if ready_serials.contains(serial.as_str()) {
+                if let Err(err) = self.begin_connect(&serial, false) {
                     log::info!("reconnect pending: {err}");
                 }
             }
         }
 
-        if self.sessions.is_empty() && self.want_serials.is_empty() {
+        if self.sessions.is_empty() && self.connecting.is_empty() && self.want_serials.is_empty() {
             let ready: Vec<_> = devices.iter().filter(|d| d.can_mirror()).cloned().collect();
             if ready.len() == 1 {
                 let serial = ready[0].serial.clone();
-                self.want_serials.insert(serial.clone());
-                if let Err(err) = self.start_session(&serial, false) {
-                    self.emit_error(Some(serial), err.to_string());
+                if self.auto_attempted.insert(serial.clone()) {
+                    self.want_serials.insert(serial.clone());
+                    if let Err(err) = self.begin_connect(&serial, false) {
+                        self.want_serials.remove(&serial);
+                        self.emit_error(Some(serial), err.to_string());
+                    }
                 }
             }
         }
@@ -752,8 +821,23 @@ impl Worker {
         }
     }
 
-    fn start_session(&mut self, serial: &str, quality_switch: bool) -> Result<()> {
-        if self.sessions.contains_key(serial) {
+    fn cancel_connecting(&mut self, serial: &str, reason: &str) -> bool {
+        let Some(task) = self.connecting.remove(serial) else {
+            return false;
+        };
+        task.cancel.store(true, Ordering::Relaxed);
+        if task.quality_switch {
+            self.replay_display_off.remove(serial);
+        }
+        self.emit(UiEvent::Disconnected {
+            serial: serial.to_string(),
+            reason: reason.to_string(),
+        });
+        true
+    }
+
+    fn begin_connect(&mut self, serial: &str, quality_switch: bool) -> Result<()> {
+        if self.sessions.contains_key(serial) || self.connecting.contains_key(serial) {
             return Ok(());
         }
         let device = self
@@ -792,322 +876,198 @@ impl Worker {
         if !device.can_mirror() {
             bail!("{}", device.reason);
         }
-        match device.platform {
-            Platform::Android => {
-                self.start_android_session(serial, device.name, quality_switch)
-            }
-            Platform::Ios => self.start_ios_session(serial, device.name),
-            Platform::Harmony => {
-                self.start_harmony_session(serial, device.name, quality_switch)
-            }
-        }
-    }
 
-    fn start_android_session(
-        &mut self,
-        serial: &str,
-        fallback_name: String,
-        quality_switch: bool,
-    ) -> Result<()> {
-        let adb_path = match self.adb.clone() {
-            Some(p) => p,
-            None => adb::find_adb(&self.prefs)?,
-        };
-        self.adb = Some(adb_path.clone());
-        self.prefs = Prefs::load();
-        let sdk = adb::sdk_int(&adb_path, serial).unwrap_or(0);
-        if sdk > 0 && sdk < 21 {
-            bail!("设备 Android API {sdk} 低于 21，无法投屏");
-        }
-
-        if self.prefs.stay_awake_for(serial) {
-            self.mark_stay_awake(&adb_path, serial);
-        }
-        if !quality_switch {
-            let _ = adb::run_adb(
-                &adb_path,
-                Some(serial),
-                &["shell", "input", "keyevent", "KEYCODE_WAKEUP"],
-            );
-        }
-
-        ensure_dir(&support_dir())?;
-        let server_path = server_cache_path();
-        let bytes = server_bytes();
-        let needs_write = fs::metadata(&server_path)
-            .map(|m| m.len() != bytes.len() as u64)
-            .unwrap_or(true);
-        if needs_write {
-            fs::write(&server_path, bytes)?;
-        }
-        adb::push_server(&adb_path, serial, &server_path)?;
-
-        let selected_quality = self.prefs.quality_for(serial);
-        let mut quality = selected_quality;
-        let mut last_err = anyhow!("无法启动投屏");
-        let stay_awake = self.prefs.stay_awake_for(serial);
-        let mut retried_push = false;
-        loop {
-            let mailbox = self.mailbox_for(serial);
-            match connect_android_once(
-                &adb_path,
-                serial,
-                fallback_name.clone(),
-                quality,
-                stay_awake,
-                mailbox,
-                self.events.clone(),
-                self.wake_tx.clone(),
-                self.worker_tx.clone(),
-            ) {
-                Ok(session) => {
-                    self.prefs.last_serial = Some(serial.to_string());
-                    let _ = self.prefs.save_session_state();
-                    self.emit(UiEvent::Connected {
-                        name: session.name.clone(),
-                        serial: serial.to_string(),
-                        platform: Platform::Android,
-                    });
-                    self.emit(UiEvent::Quality {
-                        serial: serial.to_string(),
-                        selected: selected_quality,
-                        actual: quality,
-                    });
-                    if quality != selected_quality {
-                        self.emit_status(
-                            Some(serial.to_string()),
-                            format!("编码失败，已自动降到{}", quality.label()),
-                        );
-                    }
-                    self.inputs
-                        .lock()
-                        .insert(serial.to_string(), InputSender::Std(session.input_tx.clone()));
-                    let _ = self.pointer_for(serial);
-                    self.sessions
-                        .insert(serial.to_string(), LiveSession::Android(session));
-                    self.emit(UiEvent::StayAwake {
-                        serial: serial.to_string(),
-                        enabled: stay_awake,
-                    });
-                    let restore_display_off = self.replay_display_off.remove(serial)
-                        || !self.prefs.display_on_for(serial);
-                    if restore_display_off {
-                        self.set_display_power(serial, false);
-                    } else {
-                        self.emit(UiEvent::DisplayPower {
-                            serial: serial.to_string(),
-                            on: true,
-                        });
-                    }
-                    return Ok(());
-                }
-                Err(err) => {
-                    if !retried_push {
-                        // In case `/data/local/tmp/scrcpy-server.jar` was cleared on device, re-push once.
-                        retried_push = true;
-                        adb::invalidate_server_push(serial);
-                        if adb::push_server(&adb_path, serial, &server_path).is_ok() {
-                            continue;
-                        }
-                    }
-                    last_err = err;
-                    if let Some(lower) = quality.next_lower() {
-                        quality = lower;
-                        continue;
-                    }
-                    break;
-                }
-            }
-        }
-        Err(last_err)
-    }
-
-    fn start_ios_session(&mut self, serial: &str, fallback_name: String) -> Result<()> {
-        self.emit_status(Some(serial.to_string()), "正在连接 iPhone…");
-        self.prefs = Prefs::load();
-        let quality = self.prefs.quality_for(serial);
-        let mailbox = self.mailbox_for(serial);
-        mailbox.clear();
-        let record_tap: Arc<Mutex<Option<RecordTap>>> = Arc::new(Mutex::new(None));
-
-        let serial_for_frame = serial.to_string();
-        let events_for_frame = self.events.clone();
-        let wake_for_frame = self.wake_tx.clone();
-        let tap_for_frame = record_tap.clone();
-        let telemetry = Arc::new(Mutex::new(FrameTelemetry::new(serial.to_string(), "ios")));
-        let on_frame = Arc::new(move |frame: DecodedFrame, decode_time: Duration| {
-            if let Some(tap) = tap_for_frame.lock().as_ref() {
-                tap.send_frame(frame.clone());
-            }
-            let overwritten = mailbox.publish(frame);
-            if let Some(fps) = telemetry.lock().record_frame(decode_time, overwritten) {
-                events_for_frame.lock().push(UiEvent::Fps {
-                    serial: serial_for_frame.clone(),
-                    fps,
-                });
-                let _ = wake_for_frame.try_send(());
-            }
-        });
-
-        let serial_for_ev = serial.to_string();
-        let worker_tx_ev = self.worker_tx.clone();
-        let on_event = Arc::new(move |ev: IosEvent| match ev {
-            IosEvent::Status(message) => {
-                let _ = worker_tx_ev.send(WorkerMsg::SessionStatus {
-                    serial: serial_for_ev.clone(),
-                    message,
-                });
-            }
-            IosEvent::Error(message) => {
-                let _ = worker_tx_ev.send(WorkerMsg::SessionError {
-                    serial: serial_for_ev.clone(),
-                    message,
-                });
-            }
-            IosEvent::Ended(reason) => {
-                let _ = worker_tx_ev.send(WorkerMsg::SessionEnded {
-                    serial: serial_for_ev.clone(),
-                    reason,
-                });
-            }
-        });
-
-        let inner = IosSession::start(serial, fallback_name, on_frame, on_event)?;
-        let name = inner.name.clone();
-        self.prefs.last_serial = Some(serial.to_string());
-        let _ = self.prefs.save_session_state();
-        self.emit(UiEvent::Connected {
-            name: name.clone(),
-            serial: serial.to_string(),
-            platform: Platform::Ios,
-        });
-        self.emit(UiEvent::Quality {
-            serial: serial.to_string(),
-            selected: quality,
-            actual: quality,
-        });
-        if let Some(tx) = inner.input_sender() {
-            self.inputs.lock().insert(serial.to_string(), tx);
-        }
-        let _ = self.pointer_for(serial);
-        self.sessions.insert(
+        let generation = self.next_connect_gen;
+        self.next_connect_gen = self.next_connect_gen.wrapping_add(1).max(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.connecting.insert(
             serial.to_string(),
-            LiveSession::Ios(IosLiveSession {
-                serial: serial.to_string(),
-                name,
-                quality,
-                inner,
-                record_tap,
-                record_handle: None,
-            }),
+            ConnectingTask {
+                generation,
+                cancel: cancel.clone(),
+                quality_switch,
+            },
         );
+
+        let initial_stage = if quality_switch {
+            "正在切换清晰度…".to_string()
+        } else {
+            match device.platform {
+                Platform::Android => "正在连接 Android…".to_string(),
+                Platform::Ios => "正在连接 iPhone…".to_string(),
+                Platform::Harmony => "正在连接 HarmonyOS…".to_string(),
+            }
+        };
+        self.emit(UiEvent::Connecting {
+            serial: serial.to_string(),
+            name: device.name.clone(),
+            platform: device.platform,
+            stage: initial_stage,
+        });
+
+        let serial_owned = serial.to_string();
+        let adb = self.adb.clone();
+        let hdc = self.hdc.clone();
+        let prefs = Prefs::load();
+        self.prefs = prefs.clone();
+        let mailbox = self.mailbox_for(serial);
+        let events = self.events.clone();
+        let wake_tx = self.wake_tx.clone();
+        let worker_tx = self.worker_tx.clone();
+
+        thread::Builder::new()
+            .name(format!("devicit-connect-{serial}"))
+            .spawn(move || {
+                let result = connect_device_task(
+                    device,
+                    quality_switch,
+                    adb,
+                    hdc,
+                    prefs,
+                    mailbox,
+                    events,
+                    wake_tx,
+                    worker_tx.clone(),
+                    cancel,
+                )
+                .map_err(|err| err.to_string());
+                let _ = worker_tx.send(WorkerMsg::ConnectFinished {
+                    serial: serial_owned,
+                    generation,
+                    quality_switch,
+                    result,
+                });
+            })
+            .expect("spawn connect thread");
+
         Ok(())
     }
 
-    fn start_harmony_session(
+    fn handle_connect_finished(
         &mut self,
-        serial: &str,
-        fallback_name: String,
+        serial: String,
+        generation: u64,
         quality_switch: bool,
-    ) -> Result<()> {
-        self.emit_status(Some(serial.to_string()), "正在连接 HarmonyOS…");
-        let hdc_path = match self.hdc.clone() {
-            Some(p) => p,
-            None => hdc::find_hdc(&self.prefs)?,
-        };
-        self.hdc = Some(hdc_path.clone());
-        self.prefs = Prefs::load();
-        if !quality_switch {
-            if self.prefs.stay_awake_for(serial) {
-                let _ = harmony::set_stay_awake(&hdc_path, serial, true);
-            }
-            harmony::wakeup(&hdc_path, serial);
+        result: Result<ConnectedSession, String>,
+    ) {
+        let is_current = self
+            .connecting
+            .get(&serial)
+            .map(|task| task.generation == generation)
+            .unwrap_or(false);
+        if is_current {
+            self.connecting.remove(&serial);
         }
-        let selected_quality = self.prefs.quality_for(serial);
-        let mut quality = selected_quality;
-        let mut last_err = anyhow!("无法启动 HarmonyOS 投屏");
-        loop {
-            match HarmonySession::start(&hdc_path, serial, fallback_name.clone(), quality) {
-                Ok(mut inner) => {
-                    let name = inner.name.clone();
-                    let mailbox = self.mailbox_for(serial);
-                    mailbox.clear();
-                    let record_tap: Arc<Mutex<Option<RecordTap>>> = Arc::new(Mutex::new(None));
-                    let seed = Arc::new(Mutex::new(PassthroughSeed::default()));
-                    let event_rx = inner
-                        .take_events()
-                        .ok_or_else(|| anyhow!("HarmonyOS 事件通道已被占用"))?;
 
-                    let video_thread = spawn_harmony_decode_thread(
-                        serial.to_string(),
-                        event_rx,
-                        mailbox,
-                        record_tap.clone(),
-                        seed.clone(),
-                        self.events.clone(),
-                        self.wake_tx.clone(),
-                        self.worker_tx.clone(),
-                    );
+        match result {
+            Ok(connected) => {
+                if let Some(adb) = connected.adb {
+                    self.adb = Some(adb);
+                }
+                if let Some(hdc) = connected.hdc {
+                    self.hdc = Some(hdc);
+                }
+                if let Some(orig) = connected.stay_awake_original {
+                    if !self.prefs.stay_awake_originals.contains_key(&serial) {
+                        self.prefs
+                            .stay_awake_originals
+                            .insert(serial.clone(), orig);
+                    }
+                }
+                if !is_current
+                    || !self.want_serials.contains(&serial)
+                    || self.sessions.contains_key(&serial)
+                {
+                    let adb = self.adb.clone();
+                    let hdc = self.hdc.clone();
+                    let still_active = self.connecting.contains_key(&serial)
+                        || self.sessions.contains_key(&serial);
+                    let original = if still_active {
+                        None
+                    } else {
+                        let orig = self.prefs.stay_awake_originals.remove(&serial);
+                        if orig.is_some() {
+                            let _ = self.prefs.save_session_state();
+                        }
+                        orig
+                    };
+                    thread::Builder::new()
+                        .name(format!("devicit-cancel-cleanup-{serial}"))
+                        .spawn(move || {
+                            teardown_live_session(
+                                connected.session,
+                                adb,
+                                hdc,
+                                original,
+                                still_active,
+                            );
+                        })
+                        .ok();
+                    return;
+                }
 
-                    self.prefs.last_serial = Some(serial.to_string());
-                    let _ = self.prefs.save_session_state();
-                    self.emit(UiEvent::Connected {
-                        name: name.clone(),
-                        serial: serial.to_string(),
-                        platform: Platform::Harmony,
-                    });
-                    self.emit(UiEvent::Quality {
-                        serial: serial.to_string(),
-                        selected: selected_quality,
-                        actual: quality,
-                    });
-                    if quality != selected_quality {
-                        self.emit_status(
-                            Some(serial.to_string()),
-                            format!("编码失败，已自动降到{}", quality.label()),
-                        );
-                    }
-                    if let Some(tx) = inner.input_sender() {
-                        self.inputs.lock().insert(serial.to_string(), tx);
-                    }
-                    let _ = self.pointer_for(serial);
-                    self.sessions.insert(
-                        serial.to_string(),
-                        LiveSession::Harmony(HarmonyLiveSession {
-                            serial: serial.to_string(),
-                            name,
-                            quality,
-                            inner,
-                            video_thread: Some(video_thread),
-                            record_tap,
-                            record_handle: None,
-                            seed,
-                        }),
+                let name = connected.session.name().to_string();
+                let platform = connected.session.platform();
+                self.prefs.last_serial = Some(serial.clone());
+                let _ = self.prefs.save_session_state();
+
+                self.emit(UiEvent::Connected {
+                    name,
+                    serial: serial.clone(),
+                    platform,
+                });
+                self.emit(UiEvent::Quality {
+                    serial: serial.clone(),
+                    selected: connected.selected_quality,
+                    actual: connected.actual_quality,
+                });
+                if connected.actual_quality != connected.selected_quality {
+                    self.emit_status(
+                        Some(serial.clone()),
+                        format!("编码失败，已自动降到{}", connected.actual_quality.label()),
                     );
+                }
+                if let Some(input) = connected.input {
+                    self.inputs.lock().insert(serial.clone(), input);
+                }
+                let _ = self.pointer_for(&serial);
+                self.sessions.insert(serial.clone(), connected.session);
+
+                if let Some(enabled) = connected.stay_awake {
                     self.emit(UiEvent::StayAwake {
-                        serial: serial.to_string(),
-                        enabled: self.prefs.stay_awake_for(serial),
+                        serial: serial.clone(),
+                        enabled,
                     });
-                    self.emit(UiEvent::DisplayPower {
-                        serial: serial.to_string(),
-                        on: true,
-                    });
-                    return Ok(());
                 }
-                Err(err) => {
-                    last_err = err;
-                    if let Some(lower) = quality.next_lower() {
-                        quality = lower;
-                        continue;
+                if matches!(platform, Platform::Android) {
+                    let restore_display_off = self.replay_display_off.remove(&serial)
+                        || !self.prefs.display_on_for(&serial);
+                    if restore_display_off {
+                        self.set_display_power(&serial, false);
+                    } else {
+                        self.emit(UiEvent::DisplayPower {
+                            serial: serial.clone(),
+                            on: connected.display_on,
+                        });
                     }
-                    break;
+                } else if matches!(platform, Platform::Harmony) {
+                    self.emit(UiEvent::DisplayPower {
+                        serial: serial.clone(),
+                        on: connected.display_on,
+                    });
                 }
             }
+            Err(err) => {
+                if quality_switch {
+                    self.replay_display_off.remove(&serial);
+                }
+                if !is_current || !self.want_serials.contains(&serial) {
+                    return;
+                }
+                self.want_serials.remove(&serial);
+                self.emit_error(Some(serial), err);
+            }
         }
-        if self.prefs.stay_awake_for(serial) {
-            let _ = harmony::set_stay_awake(&hdc_path, serial, false);
-        }
-        Err(last_err)
     }
 
     fn emit_record_tick(&mut self) {
@@ -1167,6 +1127,10 @@ impl Worker {
 
     fn stop_all(&mut self, reason: &str) {
         self.want_serials.clear();
+        let connecting: Vec<String> = self.connecting.keys().cloned().collect();
+        for serial in connecting {
+            self.cancel_connecting(&serial, reason);
+        }
         let serials: Vec<String> = self.sessions.keys().cloned().collect();
         for serial in serials {
             self.stop_session(&serial, reason);
@@ -1185,49 +1149,23 @@ impl Worker {
             mailbox.clear();
         }
         if let Some(session) = self.sessions.remove(serial) {
-            match session {
-                LiveSession::Android(mut android) => {
-                    android.stop.store(true, Ordering::Relaxed);
-                    let _ = android.input_tx.send(InputEvent::DisplayPower(true));
-                    drop(android.input_tx);
-                    if let Some(sock) = android.video_shutdown.take() {
-                        let _ = sock.shutdown(Shutdown::Both);
-                    }
-                    let _ = android.child.kill();
-                    let _ = android.child.wait();
-                    if let Some(t) = android.video_thread.take() {
-                        let _ = t.join();
-                    }
-                    if let Some(adb) = self.adb.clone() {
-                        let _ = adb::run_adb(
-                            &adb,
-                            Some(&android.serial),
-                            &[
-                                "reverse",
-                                "--remove",
-                                &format!("localabstract:{}", android.socket_name),
-                            ],
-                        );
-                        if reason != "正在切换清晰度" {
-                            self.restore_stay_awake(&adb, &android.serial);
-                        }
-                    }
+            let is_quality_switch = reason == "正在切换清晰度";
+            let original = if !is_quality_switch && matches!(session.platform(), Platform::Android) {
+                let orig = self.prefs.stay_awake_originals.remove(serial);
+                if orig.is_some() {
+                    let _ = self.prefs.save_session_state();
                 }
-                LiveSession::Ios(mut ios) => {
-                    ios.inner.stop();
-                }
-                LiveSession::Harmony(mut harmony) => {
-                    harmony.inner.stop();
-                    if let Some(t) = harmony.video_thread.take() {
-                        let _ = t.join();
-                    }
-                    if reason != "正在切换清晰度" {
-                        if let Some(hdc) = self.hdc.clone() {
-                            let _ = harmony::set_stay_awake(&hdc, &harmony.serial, false);
-                        }
-                    }
-                }
-            }
+                orig
+            } else {
+                None
+            };
+            teardown_live_session(
+                session,
+                self.adb.clone(),
+                self.hdc.clone(),
+                original,
+                is_quality_switch,
+            );
             self.emit(UiEvent::Disconnected {
                 serial: serial.to_string(),
                 reason: reason.to_string(),
@@ -1375,6 +1313,457 @@ impl Worker {
             }
         }
     }
+}
+
+fn teardown_live_session(
+    session: LiveSession,
+    adb: Option<PathBuf>,
+    hdc: Option<PathBuf>,
+    stay_awake_original: Option<String>,
+    is_quality_switch: bool,
+) {
+    match session {
+        LiveSession::Android(mut android) => {
+            android.stop.store(true, Ordering::Relaxed);
+            let _ = android.input_tx.send(InputEvent::DisplayPower(true));
+            drop(android.input_tx);
+            if let Some(sock) = android.video_shutdown.take() {
+                let _ = sock.shutdown(Shutdown::Both);
+            }
+            let _ = android.child.kill();
+            let _ = android.child.wait();
+            if let Some(t) = android.video_thread.take() {
+                let _ = t.join();
+            }
+            if let Some(adb) = adb {
+                let _ = adb::run_adb(
+                    &adb,
+                    Some(&android.serial),
+                    &[
+                        "reverse",
+                        "--remove",
+                        &format!("localabstract:{}", android.socket_name),
+                    ],
+                );
+                if !is_quality_switch {
+                    if let Some(original) = stay_awake_original {
+                        let _ = adb::put_setting(
+                            &adb,
+                            &android.serial,
+                            "global",
+                            "stay_on_while_plugged_in",
+                            &original,
+                        );
+                    }
+                }
+            }
+        }
+        LiveSession::Ios(mut ios) => {
+            ios.inner.stop();
+        }
+        LiveSession::Harmony(mut harmony) => {
+            harmony.inner.stop();
+            if let Some(t) = harmony.video_thread.take() {
+                let _ = t.join();
+            }
+            if !is_quality_switch {
+                if let Some(hdc) = hdc {
+                    let _ = harmony::set_stay_awake(&hdc, &harmony.serial, false);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn connect_device_task(
+    device: MirrorDevice,
+    quality_switch: bool,
+    adb: Option<PathBuf>,
+    hdc: Option<PathBuf>,
+    prefs: Prefs,
+    mailbox: FrameMailbox,
+    events: Arc<Mutex<Vec<UiEvent>>>,
+    wake_tx: SyncSender<()>,
+    worker_tx: Sender<WorkerMsg>,
+    cancel: Arc<AtomicBool>,
+) -> Result<ConnectedSession> {
+    match device.platform {
+        Platform::Android => connect_android_task(
+            &device.serial,
+            device.name,
+            adb,
+            prefs,
+            mailbox,
+            events,
+            wake_tx,
+            worker_tx,
+            cancel,
+        ),
+        Platform::Ios => connect_ios_task(
+            &device.serial,
+            device.name,
+            prefs,
+            mailbox,
+            events,
+            wake_tx,
+            worker_tx,
+            cancel,
+        ),
+        Platform::Harmony => connect_harmony_task(
+            &device.serial,
+            device.name,
+            quality_switch,
+            hdc,
+            prefs,
+            mailbox,
+            events,
+            wake_tx,
+            worker_tx,
+            cancel,
+        ),
+    }
+}
+
+fn send_stage(worker_tx: &Sender<WorkerMsg>, serial: &str, message: impl Into<String>) {
+    let _ = worker_tx.send(WorkerMsg::SessionStatus {
+        serial: serial.to_string(),
+        message: message.into(),
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn connect_android_task(
+    serial: &str,
+    fallback_name: String,
+    adb: Option<PathBuf>,
+    prefs: Prefs,
+    mailbox: FrameMailbox,
+    events: Arc<Mutex<Vec<UiEvent>>>,
+    wake_tx: SyncSender<()>,
+    worker_tx: Sender<WorkerMsg>,
+    cancel: Arc<AtomicBool>,
+) -> Result<ConnectedSession> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("已取消连接");
+    }
+    let adb_path = match adb {
+        Some(p) => p,
+        None => adb::find_adb(&prefs)?,
+    };
+
+    ensure_dir(&support_dir())?;
+    let server_path = server_cache_path();
+    let bytes = server_bytes();
+    let needs_write = fs::metadata(&server_path)
+        .map(|m| m.len() != bytes.len() as u64)
+        .unwrap_or(true);
+    if needs_write {
+        fs::write(&server_path, bytes)?;
+    }
+
+    let stay_awake = prefs.stay_awake_for(serial);
+    let need_stay_awake_orig = stay_awake && !prefs.stay_awake_originals.contains_key(serial);
+    let need_push = !adb::is_server_pushed(serial);
+
+    send_stage(
+        &worker_tx,
+        serial,
+        if need_push {
+            "正在推送 Android 投屏组件…"
+        } else {
+            "正在准备 Android 设备…"
+        },
+    );
+
+    // Run independent ADB pre-flight steps concurrently instead of sequentially.
+    // Note: `scrcpy-server` already runs with `power_on=true`, so a separate blocking
+    // `adb shell input keyevent KEYCODE_WAKEUP` (which spawns an extra ART VM) is unnecessary.
+    let (sdk_res, orig_res, push_res) = thread::scope(|scope| {
+        let h_sdk = scope.spawn(|| adb::sdk_int(&adb_path, serial).unwrap_or(0));
+        let h_orig = scope.spawn(|| {
+            if need_stay_awake_orig {
+                adb::get_setting(&adb_path, serial, "global", "stay_on_while_plugged_in").ok()
+            } else {
+                None
+            }
+        });
+        let h_push = scope.spawn(|| adb::push_server(&adb_path, serial, &server_path));
+        (
+            h_sdk.join().unwrap_or(0),
+            h_orig.join().unwrap_or(None),
+            h_push
+                .join()
+                .unwrap_or_else(|_| Err(anyhow!("推送投屏组件失败"))),
+        )
+    });
+
+    if cancel.load(Ordering::Relaxed) {
+        bail!("已取消连接");
+    }
+    if sdk_res > 0 && sdk_res < 21 {
+        bail!("设备 Android API {sdk_res} 低于 21，无法投屏");
+    }
+    push_res?;
+
+    let selected_quality = prefs.quality_for(serial);
+    let mut quality = selected_quality;
+    let mut last_err = anyhow!("无法启动投屏");
+    let mut retried_push = false;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("已取消连接");
+        }
+        send_stage(&worker_tx, serial, "正在启动 Android 投屏服务…");
+        match connect_android_once(
+            &adb_path,
+            serial,
+            fallback_name.clone(),
+            quality,
+            stay_awake,
+            mailbox.clone(),
+            events.clone(),
+            wake_tx.clone(),
+            worker_tx.clone(),
+            &cancel,
+        ) {
+            Ok(session) => {
+                let input = InputSender::Std(session.input_tx.clone());
+                return Ok(ConnectedSession {
+                    session: LiveSession::Android(session),
+                    input: Some(input),
+                    selected_quality,
+                    actual_quality: quality,
+                    stay_awake: Some(stay_awake),
+                    stay_awake_original: orig_res,
+                    display_on: true,
+                    adb: Some(adb_path),
+                    hdc: None,
+                });
+            }
+            Err(err) => {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("已取消连接");
+                }
+                if !retried_push {
+                    // In case `/data/local/tmp/scrcpy-server.jar` was cleared on device, re-push once.
+                    retried_push = true;
+                    adb::invalidate_server_push(serial);
+                    send_stage(&worker_tx, serial, "正在重新推送投屏组件…");
+                    if adb::push_server(&adb_path, serial, &server_path).is_ok() {
+                        continue;
+                    }
+                }
+                last_err = err;
+                if let Some(lower) = quality.next_lower() {
+                    quality = lower;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn connect_ios_task(
+    serial: &str,
+    fallback_name: String,
+    prefs: Prefs,
+    mailbox: FrameMailbox,
+    events: Arc<Mutex<Vec<UiEvent>>>,
+    wake_tx: SyncSender<()>,
+    worker_tx: Sender<WorkerMsg>,
+    cancel: Arc<AtomicBool>,
+) -> Result<ConnectedSession> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("已取消连接");
+    }
+    let quality = prefs.quality_for(serial);
+    mailbox.clear();
+    let record_tap: Arc<Mutex<Option<RecordTap>>> = Arc::new(Mutex::new(None));
+
+    let serial_for_frame = serial.to_string();
+    let events_for_frame = events.clone();
+    let wake_for_frame = wake_tx.clone();
+    let tap_for_frame = record_tap.clone();
+    let telemetry = Arc::new(Mutex::new(FrameTelemetry::new(serial.to_string(), "ios")));
+    let on_frame = Arc::new(move |frame: DecodedFrame, decode_time: Duration| {
+        if let Some(tap) = tap_for_frame.lock().as_ref() {
+            tap.send_frame(frame.clone());
+        }
+        let overwritten = mailbox.publish(frame);
+        if let Some(fps) = telemetry.lock().record_frame(decode_time, overwritten) {
+            events_for_frame.lock().push(UiEvent::Fps {
+                serial: serial_for_frame.clone(),
+                fps,
+            });
+            let _ = wake_for_frame.try_send(());
+        }
+    });
+
+    let serial_for_ev = serial.to_string();
+    let worker_tx_ev = worker_tx.clone();
+    let on_event = Arc::new(move |ev: IosEvent| match ev {
+        IosEvent::Status(message) => {
+            let _ = worker_tx_ev.send(WorkerMsg::SessionStatus {
+                serial: serial_for_ev.clone(),
+                message,
+            });
+        }
+        IosEvent::Error(message) => {
+            let _ = worker_tx_ev.send(WorkerMsg::SessionError {
+                serial: serial_for_ev.clone(),
+                message,
+            });
+        }
+        IosEvent::Ended(reason) => {
+            let _ = worker_tx_ev.send(WorkerMsg::SessionEnded {
+                serial: serial_for_ev.clone(),
+                reason,
+            });
+        }
+    });
+
+    let inner = IosSession::start(serial, fallback_name, on_frame, on_event, cancel)?;
+    let name = inner.name.clone();
+    let input = inner.input_sender();
+    Ok(ConnectedSession {
+        session: LiveSession::Ios(IosLiveSession {
+            serial: serial.to_string(),
+            name,
+            quality,
+            inner,
+            record_tap,
+            record_handle: None,
+        }),
+        input,
+        selected_quality: quality,
+        actual_quality: quality,
+        stay_awake: None,
+        stay_awake_original: None,
+        display_on: true,
+        adb: None,
+        hdc: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn connect_harmony_task(
+    serial: &str,
+    fallback_name: String,
+    quality_switch: bool,
+    hdc: Option<PathBuf>,
+    prefs: Prefs,
+    mailbox: FrameMailbox,
+    events: Arc<Mutex<Vec<UiEvent>>>,
+    wake_tx: SyncSender<()>,
+    worker_tx: Sender<WorkerMsg>,
+    cancel: Arc<AtomicBool>,
+) -> Result<ConnectedSession> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("已取消连接");
+    }
+    let hdc_path = match hdc {
+        Some(p) => p,
+        None => hdc::find_hdc(&prefs)?,
+    };
+    let stay_awake = prefs.stay_awake_for(serial);
+    if !quality_switch && stay_awake {
+        let _ = harmony::set_stay_awake(&hdc_path, serial, true);
+    }
+
+    let selected_quality = prefs.quality_for(serial);
+    let mut quality = selected_quality;
+    let mut last_err = anyhow!("无法启动 HarmonyOS 投屏");
+    let serial_for_status = serial.to_string();
+    let worker_tx_status = worker_tx.clone();
+    let on_status: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |message: String| {
+        let _ = worker_tx_status.send(WorkerMsg::SessionStatus {
+            serial: serial_for_status.clone(),
+            message,
+        });
+    });
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            if stay_awake {
+                let _ = harmony::set_stay_awake(&hdc_path, serial, false);
+            }
+            bail!("已取消连接");
+        }
+        match HarmonySession::start(
+            &hdc_path,
+            serial,
+            fallback_name.clone(),
+            quality,
+            quality_switch,
+            on_status.clone(),
+            cancel.clone(),
+        ) {
+            Ok(mut inner) => {
+                let name = inner.name.clone();
+                mailbox.clear();
+                let record_tap: Arc<Mutex<Option<RecordTap>>> = Arc::new(Mutex::new(None));
+                let seed = Arc::new(Mutex::new(PassthroughSeed::default()));
+                let event_rx = inner
+                    .take_events()
+                    .ok_or_else(|| anyhow!("HarmonyOS 事件通道已被占用"))?;
+
+                let video_thread = spawn_harmony_decode_thread(
+                    serial.to_string(),
+                    event_rx,
+                    mailbox,
+                    record_tap.clone(),
+                    seed.clone(),
+                    events,
+                    wake_tx,
+                    worker_tx,
+                );
+                let input = inner.input_sender();
+
+                return Ok(ConnectedSession {
+                    session: LiveSession::Harmony(HarmonyLiveSession {
+                        serial: serial.to_string(),
+                        name,
+                        quality,
+                        inner,
+                        video_thread: Some(video_thread),
+                        record_tap,
+                        record_handle: None,
+                        seed,
+                    }),
+                    input,
+                    selected_quality,
+                    actual_quality: quality,
+                    stay_awake: Some(stay_awake),
+                    stay_awake_original: None,
+                    display_on: true,
+                    adb: None,
+                    hdc: Some(hdc_path),
+                });
+            }
+            Err(err) => {
+                if cancel.load(Ordering::Relaxed) {
+                    if stay_awake {
+                        let _ = harmony::set_stay_awake(&hdc_path, serial, false);
+                    }
+                    bail!("已取消连接");
+                }
+                last_err = err;
+                if let Some(lower) = quality.next_lower() {
+                    quality = lower;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    if stay_awake {
+        let _ = harmony::set_stay_awake(&hdc_path, serial, false);
+    }
+    Err(last_err)
 }
 
 #[allow(clippy::too_many_arguments)]

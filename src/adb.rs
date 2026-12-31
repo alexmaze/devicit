@@ -216,6 +216,10 @@ pub fn sdk_int(adb: &Path, serial: &str) -> Result<u32> {
     Ok(sdk)
 }
 
+pub fn is_server_pushed(serial: &str) -> bool {
+    adb_cache().lock().pushed_server.contains(serial)
+}
+
 pub fn invalidate_server_push(serial: &str) {
     adb_cache().lock().pushed_server.remove(serial);
 }
