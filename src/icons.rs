@@ -30,6 +30,10 @@ pub const CLOSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24"
 
 pub const CHEVRON_RIGHT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>"##;
 
+pub const CHEVRON_DOWN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>"##;
+
+pub const CHECK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>"##;
+
 pub const SMARTPHONE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="3"/><line x1="10" y1="5" x2="14" y2="5"/><circle cx="12" cy="18.5" r="0.8" fill="#000000"/></svg>"##;
 
 pub const ANDROID: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4.2 9.6 7"/><path d="M16 4.2 14.4 7"/><rect x="6.2" y="7" width="11.6" height="9.2" rx="3.2"/><circle cx="9.6" cy="11.2" r="0.85" fill="#000000" stroke="none"/><circle cx="14.4" cy="11.2" r="0.85" fill="#000000" stroke="none"/><path d="M8.2 16.2v3.2"/><path d="M15.8 16.2v3.2"/><path d="M6.2 12.2H4.4v4.2"/><path d="M17.8 12.2h1.8v4.2"/></svg>"##;

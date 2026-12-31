@@ -345,6 +345,19 @@ const WINDOW_MIN_HEIGHT: f32 = 480.0;
 const MIN_PANE_ASPECT: f32 = 0.25;
 const MAX_PANE_ASPECT: f32 = 4.0;
 const DEFAULT_PANE_ASPECT: f32 = 0.45;
+const QUALITY_MENU_WIDTH: f32 = 104.0;
+
+fn quality_menu_position(
+    trigger: Bounds<Pixels>,
+    viewport: Size<Pixels>,
+    menu_width: f32,
+) -> (f32, f32) {
+    let right = f32::from(trigger.origin.x) + f32::from(trigger.size.width);
+    let max_left = (f32::from(viewport.width) - menu_width - 8.0).max(8.0);
+    let left = (right - menu_width).clamp(8.0, max_left);
+    let top = f32::from(trigger.origin.y) + f32::from(trigger.size.height) + 4.0;
+    (left, top)
+}
 
 fn pane_aspect(frame_w: u32, frame_h: u32) -> f32 {
     if frame_w > 0 && frame_h > 0 {
@@ -409,6 +422,7 @@ struct DevicePane {
     did_initial_fit: bool,
     dragging: bool,
     video_bounds: Rc<Cell<Bounds<Pixels>>>,
+    quality_trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
     status: String,
     display_on: bool,
 }
@@ -462,6 +476,7 @@ impl DevicePane {
             did_initial_fit: false,
             dragging: false,
             video_bounds,
+            quality_trigger_bounds: Rc::new(Cell::new(Bounds::default())),
             status: "已连接".into(),
             display_on,
         }
@@ -557,6 +572,7 @@ struct DevicitApp {
     add_picker_open: bool,
     add_picker_bounds: Rc<Cell<Bounds<Pixels>>>,
     update_panel_bounds: Rc<Cell<Bounds<Pixels>>>,
+    quality_menu_serial: Option<String>,
     network_history: Vec<NetworkEndpoint>,
     network_panel_open: bool,
     network_panel_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -709,6 +725,7 @@ impl DevicitApp {
             add_picker_open: false,
             add_picker_bounds: Rc::new(Cell::new(Bounds::default())),
             update_panel_bounds: Rc::new(Cell::new(Bounds::default())),
+            quality_menu_serial: None,
             network_history,
             network_panel_open: false,
             network_panel_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -918,11 +935,17 @@ impl DevicitApp {
         if self.vol_hold.as_ref().map(|(s, _, _, _)| s.as_str()) == Some(serial) {
             self.vol_hold = None;
         }
+        if self.quality_menu_serial.as_deref() == Some(serial) {
+            self.clear_quality_menu();
+        }
     }
 
     fn begin_close_pane(&mut self, serial: &str, reason: String) {
         if self.closing_serials.contains(serial) {
             return;
+        }
+        if self.quality_menu_serial.as_deref() == Some(serial) {
+            self.clear_quality_menu();
         }
         if let Some(pane) = self.panes.get_mut(serial) {
             pane.pointer.reset();
@@ -1003,6 +1026,7 @@ impl DevicitApp {
                         self.update_panel_open = true;
                         self.add_picker_open = false;
                         self.network_panel_open = false;
+                        self.clear_quality_menu();
                     }
                     dirty = true;
                 }
@@ -1217,6 +1241,9 @@ impl DevicitApp {
                     elapsed,
                     path,
                 } => {
+                    if on && self.quality_menu_serial.as_deref() == Some(serial.as_str()) {
+                        self.clear_quality_menu();
+                    }
                     if let Some(pane) = self.panes.get_mut(&serial) {
                         pane.recording = on;
                         pane.record_elapsed = elapsed;
@@ -1388,6 +1415,7 @@ impl DevicitApp {
     fn start_device(&mut self, serial: String, cx: &mut Context<Self>) {
         self.add_picker_open = false;
         self.network_panel_open = false;
+        self.clear_quality_menu();
         if self.connecting.contains_key(&serial) || self.panes.contains_key(&serial) {
             return;
         }
@@ -1420,6 +1448,7 @@ impl DevicitApp {
         if self.network_panel_open {
             self.add_picker_open = false;
             self.update_panel_open = false;
+            self.clear_quality_menu();
             self.network_feedback = None;
             self.pending_focus_network = true;
         } else {
@@ -1811,12 +1840,23 @@ impl DevicitApp {
         committed
     }
 
+    fn clear_quality_menu(&mut self) {
+        self.quality_menu_serial = None;
+    }
+
+    fn close_quality_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.quality_menu_serial.take().is_some() {
+            self.sync_hover_if_active(window, cx);
+        }
+    }
+
     fn point_in_open_panel(open: bool, bounds: Bounds<Pixels>, pos: Point<Pixels>) -> bool {
         open && bounds.size.width > px(0.) && bounds.size.height > px(0.) && bounds.contains(&pos)
     }
 
     fn pos_in_floating_panel(&self, pos: Point<Pixels>) -> bool {
-        Self::point_in_open_panel(self.add_picker_open, self.add_picker_bounds.get(), pos)
+        self.quality_menu_serial.is_some()
+            || Self::point_in_open_panel(self.add_picker_open, self.add_picker_bounds.get(), pos)
             || Self::point_in_open_panel(
                 self.update_panel_open,
                 self.update_panel_bounds.get(),
@@ -2073,6 +2113,9 @@ impl DevicitApp {
             self.send(CommandMsg::StopRecord(serial.to_string()));
         } else {
             pane.record_with_overlay = pane.crosshair_enabled;
+            if self.quality_menu_serial.as_deref() == Some(serial) {
+                self.clear_quality_menu();
+            }
             self.send(CommandMsg::StartRecord(serial.to_string()));
         }
     }
@@ -2127,6 +2170,11 @@ impl DevicitApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.keystroke.key == "escape" && self.quality_menu_serial.is_some() {
+            self.close_quality_menu(window, cx);
+            cx.notify();
+            return;
+        }
         if let Some(pane) = self.panes.get(serial) {
             if pane.input.read(cx).focus_handle.is_focused(window) {
                 return;
@@ -2295,6 +2343,25 @@ impl Render for DevicitApp {
         if !self.network_panel_open {
             self.network_panel_bounds.set(Bounds::default());
         }
+        let quality_menu_valid = self
+            .quality_menu_serial
+            .as_deref()
+            .map(|serial| {
+                self.layout_serials.iter().any(|s| s == serial)
+                    && self
+                        .panes
+                        .get(serial)
+                        .map(|p| {
+                            !p.recording
+                                && matches!(p.platform, Platform::Android | Platform::Harmony)
+                        })
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !quality_menu_valid {
+            self.clear_quality_menu();
+        }
+        let open_quality_serial = self.quality_menu_serial.clone();
 
         if window.is_window_active() {
             self.sync_system_cursor();
@@ -2448,6 +2515,9 @@ impl Render for DevicitApp {
             .when(self.add_picker_open, |el| el.child(self.add_picker(cx)))
             .when(self.update_panel_open, |el| el.child(self.update_panel(cx)))
             .when(self.network_panel_open, |el| el.child(self.network_panel(cx)))
+            .when_some(open_quality_serial, |el, serial| {
+                el.child(self.quality_dropdown_overlay(&serial, window, cx))
+            })
     }
 }
 
@@ -2582,6 +2652,7 @@ impl DevicitApp {
                             if this.add_picker_open {
                                 this.update_panel_open = false;
                                 this.network_panel_open = false;
+                                this.clear_quality_menu();
                             }
                             cx.notify();
                         }))
@@ -2774,6 +2845,7 @@ impl DevicitApp {
                         if this.update_panel_open {
                             this.add_picker_open = false;
                             this.network_panel_open = false;
+                            this.clear_quality_menu();
                         }
                         cx.notify();
                     }))
@@ -3391,6 +3463,7 @@ impl DevicitApp {
 
         div()
             .max_w_full()
+            .min_w_0()
             .flex()
             .items_center()
             .gap(px(6.))
@@ -3407,7 +3480,7 @@ impl DevicitApp {
             )
             .child(
                 div()
-                    .max_w(px(164.))
+                    .min_w_0()
                     .truncate()
                     .text_size(px(11.5))
                     .text_color(theme::text_primary())
@@ -4231,15 +4304,20 @@ impl DevicitApp {
     fn device_chrome_bar(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let serial_focus = serial.to_string();
         let serial_hide = serial.to_string();
+        let show_quality = self
+            .panes
+            .get(serial)
+            .map(|p| matches!(p.platform, Platform::Android | Platform::Harmony))
+            .unwrap_or(false);
+
         div()
             .id(SharedString::from(format!("tab-{serial}")))
             .h(px(QUALITY_BAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
-            .px(px(8.))
+            .pl(px(8.))
             .flex()
             .items_center()
-            .gap(px(8.))
             .cursor_pointer()
             .bg(theme::bg_chrome())
             .border_b_1()
@@ -4255,102 +4333,273 @@ impl DevicitApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
+                    .h_full()
                     .flex()
                     .items_center()
-                    .child(self.device_identity(serial)),
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .child(self.device_identity(serial)),
+                    )
+                    .when(show_quality, |el| {
+                        el.child(self.quality_dropdown_trigger(serial, cx))
+                    }),
             )
             .child(
                 div()
-                    .id(SharedString::from(format!("tab-close-{serial}")))
-                    .w(px(20.))
-                    .h(px(20.))
-                    .rounded(px(5.))
+                    .w(px(RAIL_WIDTH))
+                    .h_full()
+                    .flex_shrink_0()
+                    .pl(px(1.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
-                    .bg(theme::bg_surface())
-                    .hover(|s| s.bg(theme::bg_hover()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.hide_pane(&serial_hide, window, cx);
-                    }))
                     .child(
-                        svg()
-                            .data(icons::CLOSE)
-                            .size(px(10.))
-                            .text_color(theme::text_muted()),
+                        div()
+                            .id(SharedString::from(format!("tab-close-{serial}")))
+                            .w(px(22.))
+                            .h(px(22.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .bg(theme::bg_surface())
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .active(|s| s.bg(theme::bg_active()))
+                            .tooltip(Tooltip::build("关闭设备", None))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.hide_pane(&serial_hide, window, cx);
+                            }))
+                            .child(
+                                svg()
+                                    .data(icons::CLOSE)
+                                    .size(px(11.))
+                                    .text_color(theme::text_muted()),
+                            ),
                     ),
             )
     }
 
-    fn quality_segmented(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn quality_dropdown_trigger(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let pane = self.panes.get(serial);
         let locked = pane.map(|p| p.recording).unwrap_or(false);
         let selected_preset = pane
             .map(|p| p.quality_selected)
             .unwrap_or(QualityPreset::Balanced);
+        let open = !locked && self.quality_menu_serial.as_deref() == Some(serial);
+        let trigger_bounds = pane
+            .map(|p| p.quality_trigger_bounds.clone())
+            .unwrap_or_else(|| Rc::new(Cell::new(Bounds::default())));
+        let serial_click = serial.to_string();
+
+        div()
+            .id(SharedString::from(format!("quality-{serial}")))
+            .relative()
+            .flex_shrink_0()
+            .h(px(22.))
+            .pl(px(8.))
+            .pr(px(6.))
+            .rounded(px(6.))
+            .border_1()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .when(locked, |el| {
+                el.bg(theme::bg_surface())
+                    .border_color(theme::border_subtle())
+                    .text_color(theme::text_secondary())
+                    .opacity(0.48)
+                    .tooltip(Tooltip::build("录屏中不可切换清晰度", None))
+            })
+            .when(!locked && open, |el| {
+                el.cursor_pointer()
+                    .bg(theme::accent_soft())
+                    .border_color(theme::accent_border())
+                    .text_color(theme::accent())
+                    .hover(|s| s.bg(rgba(0x3b82f636)))
+            })
+            .when(!locked && !open, |el| {
+                el.cursor_pointer()
+                    .bg(theme::bg_surface())
+                    .border_color(theme::border_default())
+                    .text_color(theme::text_secondary())
+                    .hover(|s| {
+                        s.bg(theme::bg_hover())
+                            .border_color(theme::border_strong())
+                            .text_color(theme::text_primary())
+                    })
+                    .active(|s| s.bg(theme::bg_active()))
+                    .tooltip(Tooltip::build("切换画质", None))
+            })
+            .when(!locked, |el| {
+                el.on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.focused_serial = Some(serial_click.clone());
+                    if this.quality_menu_serial.as_deref() == Some(serial_click.as_str()) {
+                        this.close_quality_menu(window, cx);
+                    } else {
+                        this.add_picker_open = false;
+                        this.update_panel_open = false;
+                        this.network_panel_open = false;
+                        this.quality_menu_serial = Some(serial_click.clone());
+                        if this.any_crosshair() {
+                            this.clear_pointer_hover(cx);
+                        }
+                    }
+                    cx.notify();
+                }))
+            })
+            .child(
+                gpui::canvas(|_, _, _| (), move |bounds, _, _, _| {
+                    if trigger_bounds.get() != bounds {
+                        trigger_bounds.set(bounds);
+                    }
+                })
+                .absolute()
+                .inset_0(),
+            )
+            .child(selected_preset.label())
+            .child(
+                svg()
+                    .data(icons::CHEVRON_DOWN)
+                    .size(px(11.))
+                    .flex_shrink_0()
+                    .text_color(if open {
+                        theme::accent()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .when(open, |el| {
+                        el.with_transformation(Transformation::rotate(radians(
+                            std::f32::consts::PI,
+                        )))
+                    }),
+            )
+    }
+
+    fn quality_dropdown_overlay(
+        &self,
+        serial: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let pane = self.panes.get(serial);
+        let selected_preset = pane
+            .map(|p| p.quality_selected)
+            .unwrap_or(QualityPreset::Balanced);
+        let trigger_bounds = pane
+            .map(|p| p.quality_trigger_bounds.get())
+            .unwrap_or_default();
+        let (menu_left, menu_top) =
+            quality_menu_position(trigger_bounds, window.viewport_size(), QUALITY_MENU_WIDTH);
         let serial_owned = serial.to_string();
         let presets = [
             QualityPreset::Smooth,
             QualityPreset::Balanced,
             QualityPreset::Native,
         ];
+
         div()
-            .id(SharedString::from(format!("quality-{serial}")))
-            .flex_shrink_0()
-            .p(px(2.))
-            .rounded(px(7.))
-            .bg(theme::bg_track())
-            .border_1()
-            .border_color(theme::border_subtle())
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .when(locked, |el| {
-                el.opacity(0.48)
-                    .tooltip(Tooltip::build("录屏中不可切换清晰度", None))
-            })
-            .children(presets.into_iter().map(|preset| {
-                let selected = selected_preset == preset;
-                let serial_click = serial_owned.clone();
+            .id("quality-menu-layer")
+            .absolute()
+            .inset_0()
+            .child(
                 div()
-                    .id(SharedString::from(format!(
-                        "q-{}-{}",
-                        serial_owned,
-                        preset.label()
-                    )))
-                    .px(px(8.))
-                    .h(px(21.))
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(11.))
+                    .id("quality-menu-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_quality_menu(window, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_quality_menu(window, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_quality_menu(window, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, _, _, cx| {
+                        if this.any_crosshair() {
+                            this.clear_pointer_hover(cx);
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("quality-menu-{serial}")))
+                    .absolute()
+                    .left(px(menu_left))
+                    .top(px(menu_top))
+                    .w(px(QUALITY_MENU_WIDTH))
+                    .p(px(4.))
+                    .rounded(px(8.))
+                    .bg(theme::bg_elevated())
                     .border_1()
-                    .when(selected, |el| {
-                        el.bg(theme::bg_elevated())
-                            .border_color(theme::border_strong())
-                            .text_color(theme::text_primary())
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(!selected, |el| {
-                        el.border_color(rgba(0x00000000))
-                            .text_color(theme::text_secondary())
-                            .when(!locked, |el| {
-                                el.hover(|s| {
-                                    s.text_color(theme::text_primary()).bg(rgba(0xffffff0a))
-                                })
+                    .border_color(theme::border_strong())
+                    .shadow_md()
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(presets.into_iter().map(|preset| {
+                        let selected = selected_preset == preset;
+                        let serial_click = serial_owned.clone();
+                        div()
+                            .id(SharedString::from(format!(
+                                "q-{}-{}",
+                                serial_owned,
+                                preset.label()
+                            )))
+                            .h(px(26.))
+                            .px(px(8.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .text_size(px(11.5))
+                            .cursor_pointer()
+                            .when(selected, |el| {
+                                el.bg(theme::accent_soft())
+                                    .text_color(theme::text_primary())
+                                    .font_weight(FontWeight::MEDIUM)
                             })
-                    })
-                    .when(!locked, |el| {
-                        el.cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, _| {
+                            .when(!selected, |el| {
+                                el.text_color(theme::text_secondary())
+                                    .hover(|s| {
+                                        s.bg(theme::bg_hover()).text_color(theme::text_primary())
+                                    })
+                                    .active(|s| s.bg(theme::bg_active()))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if this
                                     .panes
                                     .get(&serial_click)
-                                    .map(|p| p.quality_selected != preset)
+                                    .map(|p| !p.recording && p.quality_selected != preset)
                                     .unwrap_or(false)
                                 {
                                     this.send(CommandMsg::SetQuality {
@@ -4358,10 +4607,21 @@ impl DevicitApp {
                                         preset,
                                     });
                                 }
+                                this.close_quality_menu(window, cx);
+                                cx.notify();
                             }))
-                    })
-                    .child(preset.label())
-            }))
+                            .child(preset.label())
+                            .when(selected, |el| {
+                                el.child(
+                                    svg()
+                                        .data(icons::CHECK)
+                                        .size(px(12.))
+                                        .flex_shrink_0()
+                                        .text_color(theme::accent()),
+                                )
+                            })
+                    })),
+            )
     }
 
     fn video_stage(
@@ -5708,8 +5968,6 @@ impl DevicitApp {
             div().into_any_element()
         };
 
-        let platform = pane.map(|p| p.platform).unwrap_or(Platform::Android);
-
         div()
             .h(px(FOOTER_HEIGHT))
             .w_full()
@@ -5725,9 +5983,6 @@ impl DevicitApp {
             .text_size(px(11.))
             .text_color(theme::text_muted())
             .child(div().flex_1().min_w_0().overflow_hidden().child(left_info))
-            .when(matches!(platform, Platform::Android | Platform::Harmony), |el| {
-                el.child(self.quality_segmented(serial, cx))
-            })
             .child(right_info)
     }
 
@@ -5784,9 +6039,9 @@ mod tests {
     use crate::device::Platform;
 
     use super::{
-        ConnectingUiState, DEFAULT_PANE_ASPECT, DevicitApp, MIN_PANE_ASPECT,
+        ConnectingUiState, DEFAULT_PANE_ASPECT, DevicitApp, MIN_PANE_ASPECT, QUALITY_MENU_WIDTH,
         clamp_appkit_frame_to_visible, clamp_or_center_window_bounds, pane_aspect, pane_flex_grow,
-        top_left_anchored_frame,
+        quality_menu_position, top_left_anchored_frame,
     };
 
     #[test]
@@ -5989,5 +6244,25 @@ mod tests {
             clamp_appkit_frame_to_visible((-100.0, -50.0), (420.0, 760.0), (-1440.0, 0.0), (1440.0, 875.0));
         assert_eq!(origin, (-1440.0 + 1440.0 - 420.0, 0.0));
         assert_eq!(size, (420.0, 760.0));
+    }
+
+    #[test]
+    fn quality_menu_position_aligns_right_edge_to_trigger_and_clamps_in_viewport() {
+        let viewport = gpui::size(gpui::px(420.), gpui::px(760.));
+        let trigger = gpui::Bounds {
+            origin: gpui::point(gpui::px(316.), gpui::px(43.)),
+            size: gpui::size(gpui::px(56.), gpui::px(22.)),
+        };
+        let (left, top) = quality_menu_position(trigger, viewport, QUALITY_MENU_WIDTH);
+        assert_eq!(left, 316.0 + 56.0 - QUALITY_MENU_WIDTH);
+        assert_eq!(top, 43.0 + 22.0 + 4.0);
+
+        // Near left edge of narrow viewport: clamped to 8px inset.
+        let left_trigger = gpui::Bounds {
+            origin: gpui::point(gpui::px(20.), gpui::px(43.)),
+            size: gpui::size(gpui::px(56.), gpui::px(22.)),
+        };
+        let (left, _) = quality_menu_position(left_trigger, viewport, QUALITY_MENU_WIDTH);
+        assert_eq!(left, 8.0);
     }
 }
