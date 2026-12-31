@@ -11,12 +11,12 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Context, DevicePixels, Entity, FocusHandle, Focusable, FontWeight,
+    App, Bounds, Context, DevicePixels, DisplayId, Entity, FocusHandle, Focusable, FontWeight,
     HoverListenerMode, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
-    Point, Render, ScrollEvent, SharedString, Styled, Subscription, TitlebarOptions,
-    Transformation, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div, point,
-    prelude::*, px, radians, relative, rgba, size, svg,
+    PlatformDisplay, Point, Render, ScrollEvent, SharedString, Size, Styled, Subscription,
+    TitlebarOptions, Transformation, Window, WindowBounds, WindowControlArea, WindowOptions,
+    actions, div, point, prelude::*, px, radians, relative, rgba, size, svg,
 };
 use objc2::Message;
 use objc2_app_kit::{NSCursor, NSView, NSViewLayerContentsPlacement};
@@ -119,6 +119,24 @@ fn top_left_anchored_frame(
     ((origin_x, origin_y), target_size)
 }
 
+fn clamp_appkit_frame_to_visible(
+    origin: (f64, f64),
+    size: (f64, f64),
+    visible_origin: (f64, f64),
+    visible_size: (f64, f64),
+) -> ((f64, f64), (f64, f64)) {
+    if visible_size.0 <= 0.0 || visible_size.1 <= 0.0 {
+        return (origin, size);
+    }
+    let width = size.0.min(visible_size.0).max(1.0);
+    let height = size.1.min(visible_size.1).max(1.0);
+    let max_x = visible_origin.0 + (visible_size.0 - width).max(0.0);
+    let max_y = visible_origin.1 + (visible_size.1 - height).max(0.0);
+    let x = origin.0.clamp(visible_origin.0, max_x);
+    let y = origin.1.clamp(visible_origin.1, max_y);
+    ((x, y), (width, height))
+}
+
 pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
@@ -139,7 +157,7 @@ pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
 
     let handle = session::spawn(prefs.clone());
     let updater = UpdateHandle::spawn(prefs.clone(), handle.wake_sender());
-    let bounds = initial_bounds(cx, &prefs);
+    let (display_id, bounds) = initial_window_placement(cx, &prefs);
     let activate_flag = Arc::new(AtomicBool::new(false));
     {
         let activate_flag = activate_flag.clone();
@@ -157,6 +175,7 @@ pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
             window_min_size: Some(size(px(WINDOW_MIN_WIDTH), px(WINDOW_MIN_HEIGHT))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Devicit".into()),
@@ -214,25 +233,109 @@ pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
     cx.activate(true);
 }
 
-fn initial_bounds(cx: &App, prefs: &Prefs) -> Bounds<Pixels> {
-    if prefs.layout_version == CURRENT_LAYOUT_VERSION {
-        if let Some(geom) = &prefs.window {
-            return Bounds {
-                origin: point(px(geom.x), px(geom.y)),
-                size: size(
-                    px(geom.width.max(WINDOW_MIN_WIDTH)),
-                    px(geom.height.max(WINDOW_MIN_HEIGHT)),
-                ),
-            };
-        }
+const MIN_RESTORE_VISIBLE_OVERLAP: f32 = 80.0;
+
+fn find_display_by_uuid(cx: &App, uuid: &str) -> Option<Rc<dyn PlatformDisplay>> {
+    cx.displays().into_iter().find(|display| {
+        display
+            .uuid()
+            .ok()
+            .map(|id| id.to_string() == uuid)
+            .unwrap_or(false)
+    })
+}
+
+fn default_window_size_for_visible(visible: Option<Bounds<Pixels>>) -> Size<Pixels> {
+    let visible_h = visible
+        .map(|b| f32::from(b.size.height))
+        .unwrap_or(900.0);
+    let height = (visible_h * 0.82)
+        .clamp(640.0, 880.0)
+        .min(visible_h.max(WINDOW_MIN_HEIGHT));
+    let video_h = (height - TITLEBAR_HEIGHT - FOOTER_HEIGHT).max(400.0);
+    let width = (video_h * DEFAULT_PANE_ASPECT + RAIL_WIDTH).clamp(360.0, 520.0);
+    size(px(width), px(height))
+}
+
+fn centered_bounds_in_visible(visible: Bounds<Pixels>, win_size: Size<Pixels>) -> Bounds<Pixels> {
+    let vw = f32::from(visible.size.width);
+    let vh = f32::from(visible.size.height);
+    let width = f32::from(win_size.width).min(vw).max(1.0);
+    let height = f32::from(win_size.height).min(vh).max(1.0);
+    let x = f32::from(visible.origin.x) + ((vw - width) * 0.5).max(0.0);
+    let y = f32::from(visible.origin.y) + ((vh - height) * 0.5).max(0.0);
+    Bounds {
+        origin: point(px(x.round()), px(y.round())),
+        size: size(px(width.round()), px(height.round())),
     }
-    let display = cx.primary_display();
-    let height = display
-        .map(|d| (d.bounds().size.height * 0.78).clamp(px(640.), px(880.)))
-        .unwrap_or(px(800.));
-    let video_h = (height - px(TITLEBAR_HEIGHT + FOOTER_HEIGHT)).max(px(400.));
-    let width = (video_h * DEFAULT_PANE_ASPECT + px(RAIL_WIDTH)).clamp(px(360.), px(520.));
-    Bounds::centered(None, size(width, height), cx)
+}
+
+fn clamp_or_center_window_bounds(
+    saved: Option<&crate::prefs::WindowGeom>,
+    visible: Bounds<Pixels>,
+    default_size: Size<Pixels>,
+) -> Bounds<Pixels> {
+    let vw = f32::from(visible.size.width);
+    let vh = f32::from(visible.size.height);
+    if vw <= 0.0 || vh <= 0.0 {
+        return Bounds {
+            origin: visible.origin,
+            size: default_size,
+        };
+    }
+
+    let Some(geom) = saved else {
+        return centered_bounds_in_visible(visible, default_size);
+    };
+    if !geom.x.is_finite()
+        || !geom.y.is_finite()
+        || !geom.width.is_finite()
+        || !geom.height.is_finite()
+    {
+        return centered_bounds_in_visible(visible, default_size);
+    }
+
+    let width = geom.width.max(WINDOW_MIN_WIDTH).min(vw).max(1.0);
+    let height = geom.height.max(WINDOW_MIN_HEIGHT).min(vh).max(1.0);
+
+    let vx = f32::from(visible.origin.x);
+    let vy = f32::from(visible.origin.y);
+    let v_right = vx + vw;
+    let v_bottom = vy + vh;
+
+    let overlap_w = (geom.x + width).min(v_right) - geom.x.max(vx);
+    let overlap_h = (geom.y + height).min(v_bottom) - geom.y.max(vy);
+    let min_overlap_w = MIN_RESTORE_VISIBLE_OVERLAP.min(width);
+    let min_overlap_h = MIN_RESTORE_VISIBLE_OVERLAP.min(height);
+
+    if overlap_w < min_overlap_w || overlap_h < min_overlap_h {
+        return centered_bounds_in_visible(visible, size(px(width), px(height)));
+    }
+
+    let max_x = vx + (vw - width).max(0.0);
+    let max_y = vy + (vh - height).max(0.0);
+    Bounds {
+        origin: point(px(geom.x.clamp(vx, max_x)), px(geom.y.clamp(vy, max_y))),
+        size: size(px(width), px(height)),
+    }
+}
+
+fn initial_window_placement(cx: &App, prefs: &Prefs) -> (Option<DisplayId>, Bounds<Pixels>) {
+    let saved = (prefs.layout_version == CURRENT_LAYOUT_VERSION)
+        .then_some(prefs.window.as_ref())
+        .flatten();
+    let display = saved
+        .and_then(|geom| geom.display_uuid.as_deref())
+        .and_then(|uuid| find_display_by_uuid(cx, uuid))
+        .or_else(|| cx.primary_display());
+    let display_id = display.as_ref().map(|d| d.id());
+    let visible = display.as_ref().map(|d| d.visible_bounds());
+    let default_size = default_window_size_for_visible(visible);
+    let bounds = match visible {
+        Some(visible) => clamp_or_center_window_bounds(saved, visible, default_size),
+        None => Bounds::centered(display_id, default_size, cx),
+    };
+    (display_id, bounds)
 }
 
 const WINDOW_MIN_WIDTH: f32 = 320.0;
@@ -496,14 +599,24 @@ impl DevicitApp {
             async {}
         });
         let bounds = cx.observe_window_bounds(window, |this, window, cx| {
-            let b = window.bounds();
-            this.prefs.layout_version = CURRENT_LAYOUT_VERSION;
-            this.prefs.window = Some(crate::prefs::WindowGeom {
-                x: f32::from(b.origin.x),
-                y: f32::from(b.origin.y),
-                width: f32::from(b.size.width),
-                height: f32::from(b.size.height),
-            });
+            if !window.is_fullscreen() {
+                let b = window.bounds();
+                let display_uuid = window
+                    .display(cx)
+                    .and_then(|display| display.uuid().ok())
+                    .map(|uuid| uuid.to_string());
+                this.prefs.layout_version = CURRENT_LAYOUT_VERSION;
+                this.prefs.window = Some(crate::prefs::WindowGeom {
+                    x: f32::from(b.origin.x),
+                    y: f32::from(b.origin.y),
+                    width: f32::from(b.size.width),
+                    height: f32::from(b.size.height),
+                    display_uuid,
+                });
+                // Debounce disk writes instead of blocking UI main thread on every drag/resize pixel.
+                this.pending_geom_save = Some(Instant::now());
+                this.fast_tick.store(true, Ordering::Relaxed);
+            }
             if let Some(pending) = &mut this.pending_layout {
                 let cur = window.viewport_size();
                 let cur_w = f32::from(cur.width);
@@ -517,9 +630,6 @@ impl DevicitApp {
                     cx.notify();
                 }
             }
-            // Debounce disk writes instead of blocking UI main thread on every drag/resize pixel.
-            this.pending_geom_save = Some(Instant::now());
-            this.fast_tick.store(true, Ordering::Relaxed);
         });
         let activation = cx.observe_window_activation(window, |this, window, _| {
             if window.is_window_active() {
@@ -1532,6 +1642,18 @@ impl DevicitApp {
                     (cur_frame.size.width, cur_frame.size.height),
                     (target_frame_size.width, target_frame_size.height),
                 );
+                let ((origin_x, origin_y), (frame_w, frame_h)) =
+                    if let Some(screen) = ns_window.screen() {
+                        let visible = screen.visibleFrame();
+                        clamp_appkit_frame_to_visible(
+                            (origin_x, origin_y),
+                            (frame_w, frame_h),
+                            (visible.origin.x, visible.origin.y),
+                            (visible.size.width, visible.size.height),
+                        )
+                    } else {
+                        ((origin_x, origin_y), (frame_w, frame_h))
+                    };
                 let new_frame = NSRect::new(
                     NSPoint::new(origin_x, origin_y),
                     NSSize::new(frame_w, frame_h),
@@ -5595,8 +5717,9 @@ mod tests {
     use crate::device::Platform;
 
     use super::{
-        ConnectingUiState, DEFAULT_PANE_ASPECT, DevicitApp, MIN_PANE_ASPECT, pane_aspect,
-        pane_flex_grow, top_left_anchored_frame,
+        ConnectingUiState, DEFAULT_PANE_ASPECT, DevicitApp, MIN_PANE_ASPECT,
+        clamp_appkit_frame_to_visible, clamp_or_center_window_bounds, pane_aspect, pane_flex_grow,
+        top_left_anchored_frame,
     };
 
     #[test]
@@ -5685,5 +5808,119 @@ mod tests {
         assert_eq!(origin.1 + size.1, 200.0 + 800.0);
         assert_eq!(origin.1, 380.0);
         assert_eq!(size, (360.0, 620.0));
+    }
+
+    #[test]
+    fn clamp_or_center_keeps_valid_window_and_pulls_partial_edge_overflow_inside() {
+        let visible = gpui::Bounds {
+            origin: gpui::point(gpui::px(0.), gpui::px(38.)),
+            size: gpui::size(gpui::px(1512.), gpui::px(874.)),
+        };
+        let default_size = gpui::size(gpui::px(420.), gpui::px(720.));
+
+        // Fully visible saved geometry is preserved.
+        let saved = crate::prefs::WindowGeom {
+            x: 200.0,
+            y: 80.0,
+            width: 420.0,
+            height: 760.0,
+            display_uuid: Some("display-a".into()),
+        };
+        let b = clamp_or_center_window_bounds(Some(&saved), visible, default_size);
+        assert_eq!(f32::from(b.origin.x), 200.0);
+        assert_eq!(f32::from(b.origin.y), 80.0);
+        assert_eq!(f32::from(b.size.width), 420.0);
+        assert_eq!(f32::from(b.size.height), 760.0);
+
+        // Partially overhanging right and bottom edges is pulled completely inside visible bounds.
+        let edge = crate::prefs::WindowGeom {
+            x: 1300.0,
+            y: 400.0,
+            width: 420.0,
+            height: 760.0,
+            display_uuid: None,
+        };
+        let b = clamp_or_center_window_bounds(Some(&edge), visible, default_size);
+        assert_eq!(f32::from(b.origin.x), 1512.0 - 420.0);
+        assert_eq!(f32::from(b.origin.y), 38.0 + 874.0 - 760.0);
+    }
+
+    #[test]
+    fn clamp_or_center_recenters_offscreen_or_titlebar_only_saved_window() {
+        let visible = gpui::Bounds {
+            origin: gpui::point(gpui::px(0.), gpui::px(38.)),
+            size: gpui::size(gpui::px(1512.), gpui::px(874.)),
+        };
+        let default_size = gpui::size(gpui::px(420.), gpui::px(720.));
+
+        // Saved from a larger external monitor, completely outside primary display.
+        let offscreen = crate::prefs::WindowGeom {
+            x: 1900.0,
+            y: 950.0,
+            width: 420.0,
+            height: 760.0,
+            display_uuid: Some("disconnected-display".into()),
+        };
+        let b = clamp_or_center_window_bounds(Some(&offscreen), visible, default_size);
+        assert_eq!(f32::from(b.origin.x), ((1512.0 - 420.0) * 0.5_f32).round());
+        assert_eq!(
+            f32::from(b.origin.y),
+            (38.0 + (874.0 - 760.0) * 0.5_f32).round()
+        );
+
+        // Only top titlebar peeking out at the bottom edge of visible bounds.
+        let titlebar_only = crate::prefs::WindowGeom {
+            x: 300.0,
+            y: 880.0, // visible bottom is 912 -> only 32px visible
+            width: 420.0,
+            height: 760.0,
+            display_uuid: None,
+        };
+        let b = clamp_or_center_window_bounds(Some(&titlebar_only), visible, default_size);
+        assert_eq!(f32::from(b.origin.x), ((1512.0 - 420.0) * 0.5_f32).round());
+        assert_eq!(
+            f32::from(b.origin.y),
+            (38.0 + (874.0 - 760.0) * 0.5_f32).round()
+        );
+
+        // Non-finite coordinates fall back to centered default size.
+        let corrupt = crate::prefs::WindowGeom {
+            x: f32::NAN,
+            y: 100.0,
+            width: 420.0,
+            height: 760.0,
+            display_uuid: None,
+        };
+        let b = clamp_or_center_window_bounds(Some(&corrupt), visible, default_size);
+        assert_eq!(f32::from(b.size.width), 420.0);
+        assert_eq!(f32::from(b.size.height), 720.0);
+        assert_eq!(f32::from(b.origin.x), ((1512.0 - 420.0) * 0.5_f32).round());
+    }
+
+    #[test]
+    fn clamp_appkit_frame_keeps_resized_window_inside_visible_screen() {
+        // Primary screen visibleFrame in AppKit bottom-left coordinates: y=70..944, x=0..1512.
+        let visible_origin = (0.0, 70.0);
+        let visible_size = (1512.0, 874.0);
+
+        // Growing width near right edge pulls origin_x left so window stays on screen.
+        let (origin, size) = top_left_anchored_frame((1200.0, 144.0), (300.0, 800.0), (720.0, 800.0));
+        let (origin, size) =
+            clamp_appkit_frame_to_visible(origin, size, visible_origin, visible_size);
+        assert_eq!(origin, (1512.0 - 720.0, 144.0));
+        assert_eq!(size, (720.0, 800.0));
+
+        // Growing height near bottom edge pushes origin_y up above the Dock.
+        let (origin, size) = top_left_anchored_frame((200.0, 80.0), (420.0, 480.0), (420.0, 800.0));
+        let (origin, size) =
+            clamp_appkit_frame_to_visible(origin, size, visible_origin, visible_size);
+        assert_eq!(origin, (200.0, 70.0));
+        assert_eq!(size, (420.0, 800.0));
+
+        // Secondary display with negative/offset AppKit origin works identically.
+        let (origin, size) =
+            clamp_appkit_frame_to_visible((-100.0, -50.0), (420.0, 760.0), (-1440.0, 0.0), (1440.0, 875.0));
+        assert_eq!(origin, (-1440.0 + 1440.0 - 420.0, 0.0));
+        assert_eq!(size, (420.0, 760.0));
     }
 }

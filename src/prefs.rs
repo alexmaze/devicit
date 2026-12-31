@@ -72,12 +72,14 @@ impl QualityPreset {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowGeom {
     pub x: f32,
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_uuid: Option<String>,
 }
 
 pub const CURRENT_LAYOUT_VERSION: u32 = 2;
@@ -486,6 +488,7 @@ mod tests {
             y: 20.0,
             width: 30.0,
             height: 40.0,
+            display_uuid: Some("11111111-2222-3333-4444-555555555555".into()),
         });
         ui.layout_version = CURRENT_LAYOUT_VERSION;
 
@@ -498,6 +501,24 @@ mod tests {
         assert_eq!(merged.quality_for("SERIAL-A"), QualityPreset::Smooth);
         assert!(!merged.display_on_for("SERIAL-A"));
         assert_eq!(merged.window.as_ref().map(|w| w.x), Some(10.0));
+        assert_eq!(
+            merged
+                .window
+                .as_ref()
+                .and_then(|w| w.display_uuid.as_deref()),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+    }
+
+    #[test]
+    fn old_window_geom_without_display_uuid_deserializes_as_none() {
+        let prefs: Prefs = serde_json::from_str(old_prefs_json()).unwrap();
+        let geom = prefs.window.expect("expected saved window geom");
+        assert_eq!(geom.x, 1.0);
+        assert_eq!(geom.y, 2.0);
+        assert_eq!(geom.width, 3.0);
+        assert_eq!(geom.height, 4.0);
+        assert_eq!(geom.display_uuid, None);
     }
 
     #[test]
