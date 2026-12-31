@@ -4,11 +4,12 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     BoxShadow, Bounds, Context, DevicePixels, Hsla, IntoElement, ObjectFit, ParentElement, Pixels,
-    Render, Rgba, Styled, Window, div, hsla, prelude::*, px, rgb, size,
+    Render, Rgba, Styled, Window, div, hsla, prelude::*, px, rgb, size, svg,
 };
 
 use crate::decoder::{DecodedFrame, PixelBuffer};
-use crate::overlay::{CrosshairSnapshot, SharedPointerState, geom_for_short_side};
+use crate::icons;
+use crate::overlay::{CrosshairSnapshot, PulseKind, SharedPointerState, geom_for_short_side};
 use crate::theme;
 
 const SHUTTER_FLASH_DURATION: Duration = Duration::from_millis(180);
@@ -179,61 +180,66 @@ fn render_gpu_crosshair(bounds: Bounds<Pixels>, snapshot: CrosshairSnapshot) -> 
     let cy = f32::from(bounds.origin.y) + snapshot.norm_y * height;
 
     let active = snapshot.active.clamp(0.0, 1.0);
-    let ring_r = geom.active_ring_radius(active);
+    let back = snapshot.back.clamp(0.0, 1.0);
+    let effect = active.max(back);
+    let ring_r = geom.ring_radius(active, back);
     let center_r = geom.active_center_radius(active);
-    let stroke = geom.active_stroke(active);
+    let stroke = geom.active_stroke(effect);
     let outer_r = ring_r + stroke * 0.5;
 
     let idle_rgb = rgb(0xffffff);
     let active_rgb = rgb(0xff5a5f);
-    let tint = lerp_rgba(idle_rgb, active_rgb, active);
+    let back_rgb = rgb(0x3b82f6);
+    let effect_rgb = if active + back > 1e-4 {
+        lerp_rgba(active_rgb, back_rgb, back / (active + back))
+    } else {
+        active_rgb
+    };
+    let tint = lerp_rgba(idle_rgb, effect_rgb, effect);
+    let border_rgb = lerp_rgba(tint, lerp_rgba(back_rgb, idle_rgb, 0.28), back);
 
-    let fill_color = with_alpha(tint, lerp(0.18, 0.22, active));
-    let border_color = with_alpha(tint, lerp(0.94, 0.98, active));
-    let dot_color = with_alpha(tint, lerp(0.96, 1.0, active));
-    let contrast_color = with_alpha(rgb(0x0b0c10), lerp(0.24, 0.08, active));
+    let fill_color = with_alpha(tint, lerp(lerp(0.18, 0.22, active), 0.78, back));
+    let border_color = with_alpha(border_rgb, lerp(0.94, 0.98, effect));
+    let dot_vis = (1.0 - back * 1.6).clamp(0.0, 1.0);
+    let dot_color = with_alpha(tint, lerp(0.96, 1.0, active) * dot_vis);
+    let contrast_color = with_alpha(rgb(0x0b0c10), lerp(0.24, 0.08, effect));
 
     let mut ring_shadows = Vec::with_capacity(2);
     ring_shadows.push(
         BoxShadow::new(
             px(0.),
             px(geom.shadow_offset_y),
-            hsla(0., 0., 0., lerp(0.16, 0.07, active)),
+            hsla(0., 0., 0., lerp(0.16, 0.07, effect)),
         )
         .blur_radius(px(geom.shadow_blur)),
     );
-    if active > 0.005 {
+    if effect > 0.005 {
         ring_shadows.push(
             BoxShadow::new(
                 px(0.),
                 px(0.),
-                Hsla::from(with_alpha(active_rgb, 0.36 * active)),
+                Hsla::from(with_alpha(effect_rgb, 0.36 * effect)),
             )
             .blur_radius(px(geom.glow_blur))
             .spread_radius(px(0.5 * geom.scale)),
         );
     }
 
-    let dot_shadows = vec![
-        BoxShadow::new(
-            px(0.),
-            px(0.5 * geom.scale),
-            hsla(0., 0., 0., lerp(0.32, 0.14, active)),
-        )
-        .blur_radius(px(2.5 * geom.scale)),
-    ];
-
     let mut layer = div().absolute().inset_0();
 
-    if let Some(pulse) = snapshot.pulse {
+    if let Some((pulse, kind)) = snapshot.pulse {
         let (pr, ps, pa) = geom.pulse_state(pulse);
         if pa > 0.005 {
-            layer = layer.child(ring_quad(cx, cy, pr, ps, with_alpha(active_rgb, pa)));
+            let ripple_rgb = match kind {
+                PulseKind::Touch => active_rgb,
+                PulseKind::Back => back_rgb,
+            };
+            layer = layer.child(ring_quad(cx, cy, pr, ps, with_alpha(ripple_rgb, pa)));
         }
     }
 
     let contrast_r = outer_r + geom.contrast_stroke * 0.5;
-    layer
+    layer = layer
         .child(touch_ring_quad(
             cx,
             cy,
@@ -249,9 +255,43 @@ fn render_gpu_crosshair(bounds: Bounds<Pixels>, snapshot: CrosshairSnapshot) -> 
             contrast_r,
             geom.contrast_stroke,
             contrast_color,
-        ))
-        .child(disk_quad(cx, cy, center_r, dot_color, dot_shadows))
-        .into_any_element()
+        ));
+
+    if dot_vis > 0.005 {
+        let dot_shadows = vec![
+            BoxShadow::new(
+                px(0.),
+                px(0.5 * geom.scale),
+                hsla(0., 0., 0., lerp(0.32, 0.14, active) * dot_vis),
+            )
+            .blur_radius(px(2.5 * geom.scale)),
+        ];
+        layer = layer.child(disk_quad(cx, cy, center_r, dot_color, dot_shadows));
+    }
+
+    if back > 0.005 {
+        let icon_size = geom.back_icon_size();
+        let nudge_x = geom.back_nudge_x(snapshot.back_progress);
+        layer = layer.child(
+            div()
+                .absolute()
+                .left(px(cx + nudge_x - icon_size * 0.5))
+                .top(px(cy - icon_size * 0.5))
+                .w(px(icon_size))
+                .h(px(icon_size))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    svg()
+                        .data(icons::BACK_INDICATOR)
+                        .size(px(icon_size))
+                        .text_color(with_alpha(idle_rgb, 0.98 * back)),
+                ),
+        );
+    }
+
+    layer.into_any_element()
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {

@@ -14,11 +14,15 @@ use parking_lot::Mutex;
 use crate::decoder::{FullRangeBufferPool, PixelBuffer};
 
 pub const CLICK_PULSE: Duration = Duration::from_millis(340);
+pub const BACK_PULSE: Duration = Duration::from_millis(420);
 const PRESS_SETTLE: Duration = Duration::from_millis(90);
 const RELEASE_FADE: Duration = Duration::from_millis(180);
+const BACK_IN_END: f32 = 0.18;
+const BACK_HOLD_END: f32 = 0.54;
 
 const IDLE_RGB: [f32; 3] = [1.0, 1.0, 1.0];
 const ACTIVE_RGB: [f32; 3] = [1.0, 90.0 / 255.0, 95.0 / 255.0];
+const BACK_RGB: [f32; 3] = [59.0 / 255.0, 130.0 / 255.0, 246.0 / 255.0];
 const CONTRAST_RGB: [f32; 3] = [11.0 / 255.0, 12.0 / 255.0, 16.0 / 255.0];
 const SHADOW_RGB: [f32; 3] = [0.0, 0.0, 0.0];
 
@@ -63,17 +67,37 @@ pub struct CrosshairGeom {
     pub glow_blur: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PulseKind {
+    Touch,
+    Back,
+}
+
 impl CrosshairGeom {
-    pub fn active_ring_radius(self, active: f32) -> f32 {
-        self.ring_r * (1.0 - 0.16 * active.clamp(0.0, 1.0))
+    pub fn ring_radius(self, active: f32, back: f32) -> f32 {
+        let a = active.clamp(0.0, 1.0);
+        let b = back.clamp(0.0, 1.0);
+        self.ring_r * (1.0 - 0.16 * a + 0.14 * b)
     }
 
     pub fn active_center_radius(self, active: f32) -> f32 {
         self.center_r * (1.0 + 0.18 * active.clamp(0.0, 1.0))
     }
 
-    pub fn active_stroke(self, active: f32) -> f32 {
-        self.stroke * (1.0 + 0.12 * active.clamp(0.0, 1.0))
+    pub fn active_stroke(self, effect: f32) -> f32 {
+        self.stroke * (1.0 + 0.12 * effect.clamp(0.0, 1.0))
+    }
+
+    pub fn back_icon_size(self) -> f32 {
+        15.0 * self.scale
+    }
+
+    pub fn back_nudge_x(self, back_progress: Option<f32>) -> f32 {
+        let Some(p) = back_progress else {
+            return 0.0;
+        };
+        let slide_t = (p / 0.25).clamp(0.0, 1.0);
+        (1.0 - ease_out_cubic(slide_t)) * 2.0 * self.scale
     }
 
     /// Returns `(radius, stroke_width, alpha)` for the expanding click ripple.
@@ -86,10 +110,12 @@ impl CrosshairGeom {
         (radius, stroke, alpha)
     }
 
-    pub fn extent(self, pulse: Option<f32>) -> f32 {
+    pub fn extent(self, back: f32, pulse: Option<(f32, PulseKind)>) -> f32 {
         let halo = self.glow_blur.max(self.shadow_blur + self.shadow_offset_y);
-        let mut r = self.ring_r + self.stroke * 0.5 + self.contrast_stroke + halo + 2.0;
-        if let Some(p) = pulse {
+        let max_ring_r = self.ring_radius(0.0, back);
+        let max_stroke = self.active_stroke(back);
+        let mut r = max_ring_r + max_stroke * 0.5 + self.contrast_stroke + halo + 2.0;
+        if let Some((p, _)) = pulse {
             let (pr, ps, _) = self.pulse_state(p);
             r = r.max(pr + ps * 0.5 + 2.0);
         }
@@ -118,8 +144,12 @@ pub struct CrosshairSnapshot {
     pub norm_y: f32,
     /// Smooth 0.0 (idle/hover) -> 1.0 (pressed/active) interpolation factor.
     pub active: f32,
-    /// Optional 0.0 -> 1.0 linear progress of the touch-down ripple.
-    pub pulse: Option<f32>,
+    /// Smooth 0.0 (idle) -> 1.0 (peak blue back button) -> 0.0 interpolation factor.
+    pub back: f32,
+    /// Optional 0.0 -> 1.0 linear progress of the back animation.
+    pub back_progress: Option<f32>,
+    /// Optional 0.0 -> 1.0 linear progress of the expanding ripple and its kind.
+    pub pulse: Option<(f32, PulseKind)>,
 }
 
 #[derive(Clone)]
@@ -138,6 +168,9 @@ struct PointerState {
     release_started_at: Option<Instant>,
     release_from_active: f32,
     ripple_started_at: Option<Instant>,
+    ripple_kind: PulseKind,
+    back_started_at: Option<Instant>,
+    back_from_intensity: f32,
     version: u64,
 }
 
@@ -165,12 +198,40 @@ impl PointerState {
         }
     }
 
-    fn pulse_at(&self, now: Instant) -> Option<f32> {
+    fn back_progress_at(&self, now: Instant) -> Option<f32> {
+        let started = self.back_started_at?;
+        let raw =
+            now.saturating_duration_since(started).as_secs_f32() / BACK_PULSE.as_secs_f32();
+        if raw < 1.0 {
+            Some(raw.clamp(0.0, 1.0))
+        } else {
+            None
+        }
+    }
+
+    fn back_at(&self, now: Instant) -> f32 {
+        let Some(p) = self.back_progress_at(now) else {
+            return 0.0;
+        };
+        if p < BACK_IN_END {
+            lerp(
+                self.back_from_intensity,
+                1.0,
+                ease_out_cubic(p / BACK_IN_END),
+            )
+        } else if p < BACK_HOLD_END {
+            1.0
+        } else {
+            1.0 - ease_out_cubic((p - BACK_HOLD_END) / (1.0 - BACK_HOLD_END))
+        }
+    }
+
+    fn pulse_at(&self, now: Instant) -> Option<(f32, PulseKind)> {
         let started = self.ripple_started_at?;
         let raw =
             now.saturating_duration_since(started).as_secs_f32() / CLICK_PULSE.as_secs_f32();
         if raw < 1.0 {
-            Some(raw.clamp(0.0, 1.0))
+            Some((raw.clamp(0.0, 1.0), self.ripple_kind))
         } else {
             None
         }
@@ -183,6 +244,9 @@ impl PointerState {
         self.release_started_at = None;
         self.release_from_active = 0.0;
         self.ripple_started_at = None;
+        self.ripple_kind = PulseKind::Touch;
+        self.back_started_at = None;
+        self.back_from_intensity = 0.0;
     }
 }
 
@@ -200,6 +264,9 @@ impl SharedPointerState {
                 release_started_at: None,
                 release_from_active: 0.0,
                 ripple_started_at: None,
+                ripple_kind: PulseKind::Touch,
+                back_started_at: None,
+                back_from_intensity: 0.0,
                 version: 0,
             })),
         }
@@ -260,7 +327,28 @@ impl SharedPointerState {
         state.press_from_active = cur;
         state.press_started_at = Some(now);
         state.release_started_at = None;
+        state.back_started_at = None;
+        state.back_from_intensity = 0.0;
         state.ripple_started_at = Some(now);
+        state.ripple_kind = PulseKind::Touch;
+        state.version = state.version.wrapping_add(1);
+    }
+
+    pub fn trigger_back(&self) {
+        self.trigger_back_at(Instant::now());
+    }
+
+    fn trigger_back_at(&self, now: Instant) {
+        let mut state = self.inner.lock();
+        let cur_back = state.back_at(now);
+        if !state.pressed {
+            state.release_started_at = None;
+            state.release_from_active = 0.0;
+        }
+        state.back_from_intensity = cur_back;
+        state.back_started_at = Some(now);
+        state.ripple_started_at = Some(now);
+        state.ripple_kind = PulseKind::Back;
         state.version = state.version.wrapping_add(1);
     }
 
@@ -308,7 +396,10 @@ impl SharedPointerState {
             && state
                 .release_started_at
                 .is_some_and(|t| now.saturating_duration_since(t) < RELEASE_FADE);
-        ripple_active || press_active || release_active
+        let back_active = state
+            .back_started_at
+            .is_some_and(|t| now.saturating_duration_since(t) < BACK_PULSE);
+        ripple_active || press_active || release_active || back_active
     }
 
     pub fn snapshot(&self, now: Instant) -> Option<CrosshairSnapshot> {
@@ -320,6 +411,8 @@ impl SharedPointerState {
             norm_x: state.norm_x,
             norm_y: state.norm_y,
             active: state.active_at(now),
+            back: state.back_at(now),
+            back_progress: state.back_progress_at(now),
             pulse: state.pulse_at(now),
         })
     }
@@ -418,7 +511,7 @@ fn draw_crosshair_locked(buffer: &CVPixelBuffer, snapshot: CrosshairSnapshot) ->
     let geom = geom_for_short_side(width.min(height) as f32);
     let cx = snapshot.norm_x * (width.saturating_sub(1) as f32);
     let cy = snapshot.norm_y * (height.saturating_sub(1) as f32);
-    let extent = geom.extent(snapshot.pulse);
+    let extent = geom.extent(snapshot.back, snapshot.pulse);
     let min_x = (cx - extent).floor().max(0.0) as i32;
     let max_x = (cx + extent).ceil().min((width - 1) as f32) as i32;
     let min_y = (cy - extent).floor().max(0.0) as i32;
@@ -534,62 +627,113 @@ fn sample_touch_ring(
     let dy = py - cy;
     let dist = (dx * dx + dy * dy).sqrt();
     let active = snapshot.active.clamp(0.0, 1.0);
-    let ring_r = geom.active_ring_radius(active);
+    let back = snapshot.back.clamp(0.0, 1.0);
+    let effect = active.max(back);
+    let effect_rgb = if active + back > 1e-4 {
+        lerp_rgb(ACTIVE_RGB, BACK_RGB, back / (active + back))
+    } else {
+        ACTIVE_RGB
+    };
+    let ring_r = geom.ring_radius(active, back);
     let center_r = geom.active_center_radius(active);
-    let stroke = geom.active_stroke(active);
+    let stroke = geom.active_stroke(effect);
     let outer_r = ring_r + stroke * 0.5;
-    let tint = lerp_rgb(IDLE_RGB, ACTIVE_RGB, active);
+    let tint = lerp_rgb(IDLE_RGB, effect_rgb, effect);
+    let border_rgb = lerp_rgb(tint, lerp_rgb(BACK_RGB, IDLE_RGB, 0.28), back);
+    let fill_alpha = lerp(lerp(0.18, 0.22, active), 0.78, back);
 
     let mut acc = PremulRgba::default();
 
-    // 1. Borderless coral click ripple (behind the main touch ring).
-    if let Some(pulse) = snapshot.pulse {
+    // 1. Borderless click/back ripple (behind the main touch ring).
+    if let Some((pulse, kind)) = snapshot.pulse {
         let (pr, ps, pa) = geom.pulse_state(pulse);
         if pa > 0.002 {
-            acc.over(ACTIVE_RGB, coverage_ring(dist, pr, ps) * pa);
+            let ripple_rgb = match kind {
+                PulseKind::Touch => ACTIVE_RGB,
+                PulseKind::Back => BACK_RGB,
+            };
+            acc.over(ripple_rgb, coverage_ring(dist, pr, ps) * pa);
         }
     }
 
-    // 2. Soft neutral ambient drop shadow + active coral outer glow.
+    // 2. Soft neutral ambient drop shadow + active/back outer glow.
     let dy_shadow = dy - geom.shadow_offset_y;
     let dist_shadow = (dx * dx + dy_shadow * dy_shadow).sqrt();
     let shadow_d = (dist_shadow - outer_r).max(0.0);
-    let shadow_a = lerp(0.16, 0.07, active) * soft_falloff(shadow_d, geom.shadow_blur);
+    let shadow_a = lerp(0.16, 0.07, effect) * soft_falloff(shadow_d, geom.shadow_blur);
     acc.over(SHADOW_RGB, shadow_a);
 
-    if active > 0.005 {
+    if effect > 0.005 {
         let glow_d = (dist - (outer_r + 0.5 * geom.scale)).max(0.0);
-        let glow_a = 0.36 * active * soft_falloff(glow_d, geom.glow_blur);
-        acc.over(ACTIVE_RGB, glow_a);
+        let glow_a = 0.36 * effect * soft_falloff(glow_d, geom.glow_blur);
+        acc.over(effect_rgb, glow_a);
     }
 
-    // 3. Main frosted-glass fill + crisp ring border.
-    acc.over(tint, coverage_disk(dist, ring_r) * lerp(0.18, 0.22, active));
+    // 3. Main frosted-glass / blue-badge fill + crisp ring border.
+    acc.over(tint, coverage_disk(dist, ring_r) * fill_alpha);
     acc.over(
-        tint,
-        coverage_ring(dist, ring_r, stroke) * lerp(0.94, 0.98, active),
+        border_rgb,
+        coverage_ring(dist, ring_r, stroke) * lerp(0.94, 0.98, effect),
     );
 
     // 4. Delicate outer contrast hairline (keeps white ring crisp on white UI without cartoon outline).
     let contrast_r = outer_r + geom.contrast_stroke * 0.5;
-    let contrast_a = lerp(0.24, 0.08, active);
+    let contrast_a = lerp(0.24, 0.08, effect);
     acc.over(
         CONTRAST_RGB,
         coverage_ring(dist, contrast_r, geom.contrast_stroke) * contrast_a,
     );
 
-    // 5. Center micro pinpoint dot with subtle local shadow.
-    let dy_dot = dy - 0.5 * geom.scale;
-    let dist_dot = (dx * dx + dy_dot * dy_dot).sqrt();
-    let dot_shadow_d = (dist_dot - center_r).max(0.0);
-    let dot_shadow_a = lerp(0.32, 0.14, active) * soft_falloff(dot_shadow_d, 2.5 * geom.scale);
-    acc.over(SHADOW_RGB, dot_shadow_a);
-    acc.over(
-        tint,
-        coverage_disk(dist, center_r) * lerp(0.96, 1.0, active),
-    );
+    // 5. Center micro pinpoint dot with subtle local shadow (fades out while back icon shows).
+    let dot_vis = (1.0 - back * 1.6).clamp(0.0, 1.0);
+    if dot_vis > 0.005 {
+        let dy_dot = dy - 0.5 * geom.scale;
+        let dist_dot = (dx * dx + dy_dot * dy_dot).sqrt();
+        let dot_shadow_d = (dist_dot - center_r).max(0.0);
+        let dot_shadow_a =
+            lerp(0.32, 0.14, active) * dot_vis * soft_falloff(dot_shadow_d, 2.5 * geom.scale);
+        acc.over(SHADOW_RGB, dot_shadow_a);
+        acc.over(
+            tint,
+            coverage_disk(dist, center_r) * lerp(0.96, 1.0, active) * dot_vis,
+        );
+    }
+
+    // 6. Internal crisp white back chevron matching `icons::BACK_INDICATOR`.
+    if back > 0.005 {
+        let icon_size = geom.back_icon_size();
+        let unit = icon_size / 24.0;
+        let lx = dx - geom.back_nudge_x(snapshot.back_progress);
+        let ly = dy;
+        let top = (2.5 * unit, -5.5 * unit);
+        let mid = (-3.0 * unit, 0.0);
+        let bot = (2.5 * unit, 5.5 * unit);
+        let d_chevron = sd_segment(lx, ly, top.0, top.1, mid.0, mid.1)
+            .min(sd_segment(lx, ly, mid.0, mid.1, bot.0, bot.1));
+        let half_stroke = 1.2 * unit;
+        let cov = (half_stroke + 0.55 - d_chevron).clamp(0.0, 1.0);
+        if cov > 0.002 {
+            acc.over(IDLE_RGB, cov * 0.98 * back);
+        }
+    }
 
     acc.to_straight_rgb()
+}
+
+fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = bax * bax + bay * bay;
+    let h = if denom > f32::EPSILON {
+        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let rx = pax - bax * h;
+    let ry = pay - bay * h;
+    (rx * rx + ry * ry).sqrt()
 }
 
 fn soft_falloff(dist: f32, blur: f32) -> f32 {
@@ -652,7 +796,7 @@ mod tests {
         let t0 = Instant::now();
         state.press_at(t0);
         let s0 = state.snapshot(t0).unwrap();
-        assert_eq!(s0.pulse, Some(0.0));
+        assert_eq!(s0.pulse, Some((0.0, PulseKind::Touch)));
         assert!(state.is_animating(t0));
 
         // Quick 20ms tap release still guarantees visible coral highlight.
@@ -715,7 +859,7 @@ mod tests {
         assert!(rm > (geom.ring_r + geom.pulse_max_r) * 0.5);
         assert!(s0 > sm && sm > s1);
         assert!(a0 > am && am > a1 && a1.abs() < 1e-5);
-        assert!(geom.extent(Some(1.0)) >= geom.pulse_max_r + 1.0);
+        assert!(geom.extent(0.0, Some((1.0, PulseKind::Touch))) >= geom.pulse_max_r + 1.0);
     }
 
     #[test]
@@ -725,6 +869,8 @@ mod tests {
             norm_x: 0.5,
             norm_y: 0.5,
             active: 0.0,
+            back: 0.0,
+            back_progress: None,
             pulse: None,
         };
         let (center_rgb, center_a) = sample_touch_ring(100.0, 100.0, 100.0, 100.0, geom, idle)
@@ -736,7 +882,9 @@ mod tests {
             norm_x: 0.5,
             norm_y: 0.5,
             active: 1.0,
-            pulse: Some(0.5),
+            back: 0.0,
+            back_progress: None,
+            pulse: Some((0.5, PulseKind::Touch)),
         };
         let (pr, _, _) = geom.pulse_state(0.5);
         let (ripple_rgb, ripple_a) =
@@ -745,5 +893,102 @@ mod tests {
         assert!(ripple_a > 0.1);
         // Pure coral ripple (no dark outline contaminating it): R >> G, B.
         assert!(ripple_rgb[0] > 0.85 && ripple_rgb[0] > ripple_rgb[1] * 1.8);
+    }
+
+    #[test]
+    fn back_trigger_animates_blue_envelope_and_restores_cleanly() {
+        let state = SharedPointerState::new();
+        state.set_enabled(true);
+        state.set_hover(Some((0.5, 0.5)));
+
+        let t0 = Instant::now();
+        state.trigger_back_at(t0);
+        let s0 = state.snapshot(t0).unwrap();
+        assert_eq!(s0.pulse, Some((0.0, PulseKind::Back)));
+        assert_eq!(s0.back_progress, Some(0.0));
+        assert!(state.is_animating(t0));
+
+        // During hold window (~120ms): peak blue intensity and active blue ripple.
+        let t_hold = t0 + Duration::from_millis(120);
+        let s_hold = state.snapshot(t_hold).unwrap();
+        assert!((s_hold.back - 1.0).abs() < 1e-4, "back={}", s_hold.back);
+        assert!(s_hold.pulse.is_some_and(|(_, kind)| kind == PulseKind::Back));
+        assert!(state.is_animating(t_hold));
+
+        // During restore fade (~320ms): smoothly fading back towards idle.
+        let t_fade = t0 + Duration::from_millis(320);
+        let s_fade = state.snapshot(t_fade).unwrap();
+        assert!(s_fade.back > 0.0 && s_fade.back < 1.0, "back={}", s_fade.back);
+        assert!(state.is_animating(t_fade));
+
+        // After BACK_PULSE completes: fully back to idle, no idle spin.
+        let t_end = t0 + Duration::from_millis(450);
+        let s_end = state.snapshot(t_end).unwrap();
+        assert_eq!(s_end.back, 0.0);
+        assert_eq!(s_end.back_progress, None);
+        assert_eq!(s_end.pulse, None);
+        assert!(!state.is_animating(t_end));
+    }
+
+    #[test]
+    fn rapid_back_and_left_click_override_cleanly() {
+        let state = SharedPointerState::new();
+        state.set_enabled(true);
+        state.set_hover(Some((0.5, 0.5)));
+
+        let t0 = Instant::now();
+        state.trigger_back_at(t0);
+        // Rapid second back at 280ms smoothly continues from current intensity without dropping to 0.
+        let t_re = t0 + Duration::from_millis(280);
+        let before_re = state.snapshot(t_re).unwrap().back;
+        assert!(before_re > 0.1);
+        state.trigger_back_at(t_re);
+        let at_re = state.snapshot(t_re).unwrap();
+        assert!((at_re.back - before_re).abs() < 1e-4);
+        assert_eq!(at_re.pulse, Some((0.0, PulseKind::Back)));
+
+        // Left-click during back animation immediately switches to red touch feedback.
+        let t_click = t_re + Duration::from_millis(80);
+        state.press_at(t_click);
+        let s_click = state.snapshot(t_click).unwrap();
+        assert_eq!(s_click.back, 0.0);
+        assert_eq!(s_click.back_progress, None);
+        assert_eq!(s_click.pulse, Some((0.0, PulseKind::Touch)));
+    }
+
+    #[test]
+    fn back_ring_sampling_renders_blue_badge_white_chevron_and_blue_ripple() {
+        let geom = geom_for_short_side(420.0);
+        let snapshot = CrosshairSnapshot {
+            norm_x: 0.5,
+            norm_y: 0.5,
+            active: 0.0,
+            back: 1.0,
+            back_progress: Some(0.35),
+            pulse: Some((0.5, PulseKind::Back)),
+        };
+
+        // Apex of chevron `‹` at (-3.0/24 * icon_size, 0) renders bright white.
+        let unit = geom.back_icon_size() / 24.0;
+        let (apex_rgb, apex_a) =
+            sample_touch_ring(100.0 - 3.0 * unit, 100.0, 100.0, 100.0, geom, snapshot)
+                .expect("back chevron apex should be visible");
+        assert!(apex_a > 0.95);
+        assert!(apex_rgb[0] > 0.9 && apex_rgb[1] > 0.9 && apex_rgb[2] > 0.9);
+
+        // Interior of blue badge away from chevron renders vivid blue (B >> R).
+        let (badge_rgb, badge_a) =
+            sample_touch_ring(100.0 - 7.5 * geom.scale, 100.0, 100.0, 100.0, geom, snapshot)
+                .expect("blue badge fill should be visible");
+        assert!(badge_a > 0.7);
+        assert!(badge_rgb[2] > 0.85 && badge_rgb[2] > badge_rgb[0] * 2.5);
+
+        // Expanding ripple is pure blue (B >> R).
+        let (pr, _, _) = geom.pulse_state(0.5);
+        let (ripple_rgb, ripple_a) =
+            sample_touch_ring(100.0 + pr, 100.0, 100.0, 100.0, geom, snapshot)
+                .expect("blue ripple ring should be visible");
+        assert!(ripple_a > 0.1);
+        assert!(ripple_rgb[2] > 0.85 && ripple_rgb[2] > ripple_rgb[0] * 2.5);
     }
 }

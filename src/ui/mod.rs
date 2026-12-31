@@ -4696,8 +4696,20 @@ impl DevicitApp {
                     this.focused_serial = Some(serial_right.clone());
                     if let Some(pane) = this.panes.get(&serial_right) {
                         window.focus(&pane.video_focus, cx);
-                        if pane.map_point(ev.position, false).is_some() {
-                            this.send_to(&serial_right, InputEvent::Back);
+                    }
+                    this.sync_pointer_hover(ev.position, cx);
+                    let in_video = this
+                        .panes
+                        .get(&serial_right)
+                        .is_some_and(|pane| pane.map_point(ev.position, false).is_some());
+                    if in_video {
+                        this.send_to(&serial_right, InputEvent::Back);
+                        if let Some(pane) = this.panes.get(&serial_right) {
+                            if pane.crosshair_enabled {
+                                pane.pointer.trigger_back();
+                                pane.surface_view.update(cx, |_, cx| cx.notify());
+                                this.fast_tick.store(true, Ordering::Relaxed);
+                            }
                         }
                     }
                 }),
