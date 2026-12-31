@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     BoxShadow, Bounds, Context, DevicePixels, Hsla, IntoElement, ObjectFit, ParentElement, Pixels,
@@ -10,6 +10,8 @@ use gpui::{
 use crate::decoder::{DecodedFrame, PixelBuffer};
 use crate::overlay::{CrosshairSnapshot, SharedPointerState, geom_for_short_side};
 use crate::theme;
+
+const SHUTTER_FLASH_DURATION: Duration = Duration::from_millis(180);
 
 /// Dedicated GPUI Entity for rendering only the video surface and optional GPU-primitive crosshair.
 /// Keeps high-frequency (60-120fps) frame swaps and mouse-hover crosshair updates isolated from
@@ -21,6 +23,7 @@ pub(super) struct VideoSurfaceView {
     pointer: SharedPointerState,
     crosshair_enabled: bool,
     video_bounds: Rc<Cell<Bounds<Pixels>>>,
+    flash_started: Option<Instant>,
 }
 
 impl VideoSurfaceView {
@@ -36,6 +39,27 @@ impl VideoSurfaceView {
             pointer,
             crosshair_enabled,
             video_bounds,
+            flash_started: None,
+        }
+    }
+
+    pub fn trigger_shutter_flash(&mut self, cx: &mut Context<Self>) {
+        self.flash_started = Some(Instant::now());
+        cx.notify();
+    }
+
+    /// Advances the shutter flash animation. Returns `true` while still flashing.
+    pub fn tick_flash(&mut self, now: Instant, cx: &mut Context<Self>) -> bool {
+        let Some(started) = self.flash_started else {
+            return false;
+        };
+        if now.saturating_duration_since(started) < SHUTTER_FLASH_DURATION {
+            cx.notify();
+            true
+        } else {
+            self.flash_started = None;
+            cx.notify();
+            false
         }
     }
 
@@ -84,17 +108,25 @@ impl Render for VideoSurfaceView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let bounds_cell = self.video_bounds.clone();
         let frame = self.frame.clone();
+        let now = Instant::now();
         let crosshair = if self.crosshair_enabled {
-            match (
-                self.pointer.snapshot(Instant::now()),
-                self.rendered_local_bounds(),
-            ) {
+            match (self.pointer.snapshot(now), self.rendered_local_bounds()) {
                 (Some(snapshot), Some(bounds)) => Some((snapshot, bounds)),
                 _ => None,
             }
         } else {
             None
         };
+        let flash_alpha = self.flash_started.and_then(|started| {
+            let elapsed = now.saturating_duration_since(started);
+            if elapsed < SHUTTER_FLASH_DURATION {
+                let t = elapsed.as_secs_f32() / SHUTTER_FLASH_DURATION.as_secs_f32();
+                let inv = 1.0 - t;
+                Some(0.28 * inv * inv)
+            } else {
+                None
+            }
+        });
 
         div()
             .size_full()
@@ -127,6 +159,9 @@ impl Render for VideoSurfaceView {
             })
             .when_some(crosshair, |el, (snapshot, bounds)| {
                 el.child(render_gpu_crosshair(bounds, snapshot))
+            })
+            .when_some(flash_alpha, |el, alpha| {
+                el.child(div().absolute().inset_0().bg(hsla(0., 0., 1., alpha)))
             })
     }
 }

@@ -2,11 +2,10 @@ use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
-use chrono::Local;
+use anyhow::{Result, bail};
 
 use crate::h264;
-use crate::paths::{ensure_dir, movies_dir};
+use crate::paths::{create_unique_media_file, movies_dir};
 
 pub struct Recorder {
     path: PathBuf,
@@ -31,16 +30,7 @@ struct Sample {
 
 impl Recorder {
     pub fn start(device_name: &str) -> Result<Self> {
-        ensure_dir(&movies_dir())?;
-        let stamp = Local::now().format("%Y%m%d-%H%M%S");
-        let safe = sanitize(device_name);
-        let mut path = movies_dir().join(format!("{safe}-{stamp}.mp4"));
-        let mut n = 2;
-        while path.exists() {
-            path = movies_dir().join(format!("{safe}-{stamp}-{n}.mp4"));
-            n += 1;
-        }
-        let file = File::create(&path).with_context(|| format!("无法创建 {}", path.display()))?;
+        let (path, file) = create_unique_media_file(&movies_dir(), device_name, "mp4")?;
         Ok(Self {
             path,
             file: BufWriter::with_capacity(256 * 1024, file),
@@ -170,20 +160,6 @@ impl Recorder {
         self.written += 16;
         Ok(())
     }
-}
-
-fn sanitize(name: &str) -> String {
-    let s: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if s.is_empty() { "device".into() } else { s }
 }
 
 fn box_ftyp() -> Vec<u8> {

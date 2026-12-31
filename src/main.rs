@@ -22,6 +22,7 @@ mod paths;
 mod prefs;
 mod protocol;
 mod recorder;
+mod screenshot;
 mod session;
 mod text_input;
 mod theme;

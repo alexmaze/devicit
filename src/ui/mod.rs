@@ -11,12 +11,13 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Context, DevicePixels, DisplayId, Entity, FocusHandle, Focusable, FontWeight,
-    HoverListenerMode, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
-    PlatformDisplay, Point, Render, ScrollEvent, SharedString, Size, Styled, Subscription,
-    TitlebarOptions, Transformation, Window, WindowBounds, WindowControlArea, WindowOptions,
-    actions, div, point, prelude::*, px, radians, relative, rgba, size, svg,
+    App, Bounds, ClipboardItem, Context, DevicePixels, DisplayId, Entity, FocusHandle, Focusable,
+    FontWeight, HoverListenerMode, Image, ImageFormat, InteractiveElement, IntoElement, KeyBinding,
+    KeyDownEvent, Menu, MenuItem, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ParentElement, Pixels, PlatformDisplay, Point, Render, ScrollEvent, SharedString,
+    Size, Styled, Subscription, TitlebarOptions, Transformation, Window, WindowBounds,
+    WindowControlArea, WindowOptions, actions, div, point, prelude::*, px, radians, relative, rgba,
+    size, svg,
 };
 use objc2::Message;
 use objc2_app_kit::{NSCursor, NSView, NSViewLayerContentsPlacement};
@@ -31,6 +32,7 @@ use crate::input::InputEvent;
 use crate::keymap;
 use crate::overlay::SharedPointerState;
 use crate::prefs::{CURRENT_LAYOUT_VERSION, NetworkEndpoint, Prefs, QualityPreset};
+use crate::screenshot;
 use crate::session::{
     self, CommandMsg, FrameMailbox, NetworkActionKind, SessionHandle, UiEvent,
 };
@@ -398,7 +400,7 @@ struct DevicePane {
     quality_actual: QualityPreset,
     recording: bool,
     record_elapsed: Duration,
-    last_record: Option<PathBuf>,
+    last_capture: Option<PathBuf>,
     pointer: SharedPointerState,
     crosshair_enabled: bool,
     stay_awake: bool,
@@ -451,7 +453,7 @@ impl DevicePane {
             quality_actual: quality,
             recording: false,
             record_elapsed: Duration::ZERO,
-            last_record: None,
+            last_capture: None,
             pointer,
             crosshair_enabled,
             stay_awake,
@@ -1222,7 +1224,7 @@ impl DevicitApp {
                             pane.record_with_overlay = false;
                         }
                         if path.is_some() {
-                            pane.last_record = path;
+                            pane.last_capture = path;
                         }
                     }
                 }
@@ -1329,6 +1331,12 @@ impl DevicitApp {
             if pane.crosshair_enabled && pane.pointer.is_animating(now) {
                 any_animating = true;
                 pane.surface_view.update(cx, |_, cx| cx.notify());
+            }
+            if pane
+                .surface_view
+                .update(cx, |view, cx| view.tick_flash(now, cx))
+            {
+                any_animating = true;
             }
         }
 
@@ -2067,6 +2075,49 @@ impl DevicitApp {
             pane.record_with_overlay = pane.crosshair_enabled;
             self.send(CommandMsg::StartRecord(serial.to_string()));
         }
+    }
+
+    fn take_screenshot(&mut self, serial: &str, cx: &mut Context<Self>) {
+        let Some(pane) = self.panes.get(serial) else {
+            return;
+        };
+        let Some(frame) = pane.mailbox.latest() else {
+            self.show_toast("当前暂无画面，无法截图", true);
+            self.fast_tick.store(true, Ordering::Relaxed);
+            cx.notify();
+            return;
+        };
+        let device_name = pane.device_name.clone();
+        pane.surface_view
+            .update(cx, |v, cx| v.trigger_shutter_flash(cx));
+        self.fast_tick.store(true, Ordering::Relaxed);
+
+        let serial_owned = serial.to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { screenshot::capture_frame(&frame, &device_name) })
+                .await;
+            let _ = this.update(cx, move |this, cx| {
+                match result {
+                    Ok(shot) => {
+                        let image = Image::from_bytes(ImageFormat::Png, shot.png_bytes);
+                        cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                        if let Some(pane) = this.panes.get_mut(&serial_owned) {
+                            pane.last_capture = Some(shot.path);
+                        }
+                        this.show_toast("已截图并复制到剪贴板", false);
+                    }
+                    Err(err) => {
+                        log::error!("screenshot failed ({serial_owned}): {err:#}");
+                        this.show_toast(format!("截图失败: {err}"), true);
+                    }
+                }
+                this.fast_tick.store(true, Ordering::Relaxed);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn on_video_key(
@@ -4535,6 +4586,7 @@ impl DevicitApp {
             .items_center()
             .gap(px(4.))
             .child(self.rail_record_btn(serial, cx))
+            .child(self.rail_screenshot_btn(serial, cx))
             .child(self.rail_crosshair_btn(serial, cx))
             .child(self.rail_ime_btn(serial, cx))
             .child(rail_divider())
@@ -4671,6 +4723,21 @@ impl DevicitApp {
             } else {
                 theme::text_secondary()
             }))
+    }
+
+    fn rail_screenshot_btn(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let serial_owned = serial.to_string();
+        self.rail_icon_btn(
+            SharedString::from(format!("rail-screenshot-{serial}")),
+            icons::CAMERA,
+            "一键截图（保存并复制）",
+            None,
+            cx,
+            move |this, _, _, cx| {
+                this.focused_serial = Some(serial_owned.clone());
+                this.take_screenshot(&serial_owned, cx);
+            },
+        )
     }
 
     fn rail_crosshair_btn(&self, serial: &str, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5547,7 +5614,7 @@ impl DevicitApp {
 
         let recording = pane.map(|p| p.recording).unwrap_or(false);
         let record_elapsed = pane.map(|p| p.record_elapsed).unwrap_or_default();
-        let last_record = pane.and_then(|p| p.last_record.clone());
+        let last_capture = pane.and_then(|p| p.last_capture.clone());
         let serial_dismiss = serial.to_string();
 
         let right_info = if recording {
@@ -5568,7 +5635,7 @@ impl DevicitApp {
                 )
                 .child(format!("录制 {:02}:{:02}", secs / 60, secs % 60))
                 .into_any_element()
-        } else if let Some(path) = last_record {
+        } else if let Some(path) = last_capture {
             div()
                 .flex_shrink_0()
                 .flex()
@@ -5625,7 +5692,7 @@ impl DevicitApp {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(pane) = this.panes.get_mut(&serial_dismiss) {
-                                pane.last_record = None;
+                                pane.last_capture = None;
                             }
                             cx.notify();
                         }))
