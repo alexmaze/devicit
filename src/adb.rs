@@ -15,6 +15,7 @@ static SERVER_STARTED: AtomicBool = AtomicBool::new(false);
 struct AdbCache {
     sdk: HashMap<String, u32>,
     pushed_server: HashSet<String>,
+    friendly_names: HashMap<String, Option<String>>,
 }
 
 fn adb_cache() -> &'static Mutex<AdbCache> {
@@ -37,11 +38,14 @@ pub struct AdbDevice {
     pub usb: bool,
     pub model: String,
     pub product: String,
+    pub friendly_name: String,
 }
 
 impl AdbDevice {
     pub fn display_name(&self) -> String {
-        if !self.model.is_empty() {
+        if !self.friendly_name.is_empty() {
+            self.friendly_name.clone()
+        } else if !self.model.is_empty() {
             self.model.clone()
         } else if !self.product.is_empty() {
             self.product.clone()
@@ -184,19 +188,102 @@ pub fn list_devices(adb: &Path) -> Result<Vec<AdbDevice>> {
             usb,
             model,
             product,
+            friendly_name: String::new(),
         });
     }
-    let ready: HashSet<&str> = devices
+    let ready: HashSet<String> = devices
         .iter()
         .filter(|d| d.usb && matches!(d.state, DeviceState::Device))
-        .map(|d| d.serial.as_str())
+        .map(|d| d.serial.clone())
         .collect();
     {
         let mut cache = adb_cache().lock();
         cache.sdk.retain(|s, _| ready.contains(s.as_str()));
         cache.pushed_server.retain(|s| ready.contains(s.as_str()));
+        cache
+            .friendly_names
+            .retain(|s, _| ready.contains(s.as_str()));
+    }
+    for device in &mut devices {
+        if device.usb && matches!(device.state, DeviceState::Device) {
+            if let Some(name) = resolve_friendly_name(adb, &device.serial) {
+                device.friendly_name = name;
+            }
+        }
     }
     Ok(devices)
+}
+
+pub fn parse_friendly_name_output(output: &str) -> Option<String> {
+    for raw in output.lines() {
+        let candidate = raw.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        let lower = candidate.to_ascii_lowercase();
+        if matches!(lower.as_str(), "null" | "unknown" | "none" | "n/a")
+            || lower.contains("exception")
+            || lower.contains("error")
+            || lower.contains("not found")
+            || lower.contains("inaccessible")
+            || lower.contains("permission denied")
+            || lower.starts_with("cmd:")
+        {
+            continue;
+        }
+        return Some(candidate.to_string());
+    }
+    None
+}
+
+fn resolve_friendly_name(adb: &Path, serial: &str) -> Option<String> {
+    if let Some(cached) = adb_cache().lock().friendly_names.get(serial).cloned() {
+        return cached;
+    }
+    let probe = "getprop ro.product.marketname; \
+                 getprop ro.product.odm.marketname; \
+                 getprop ro.product.vendor.marketname; \
+                 getprop ro.config.marketing_name; \
+                 getprop ro.vivo.market.name; \
+                 settings get global device_name 2>/dev/null; \
+                 getprop persist.sys.device_name";
+    let Ok(out) = run_adb(adb, Some(serial), &["shell", probe]) else {
+        return None;
+    };
+    let resolved = parse_friendly_name_output(&out);
+    adb_cache()
+        .lock()
+        .friendly_names
+        .insert(serial.to_string(), resolved.clone());
+    resolved
+}
+
+pub fn cached_friendly_name(serial: &str) -> Option<String> {
+    adb_cache()
+        .lock()
+        .friendly_names
+        .get(serial)
+        .and_then(|name| name.clone())
+}
+
+pub fn choose_session_name(
+    cached_friendly: Option<&str>,
+    fallback_name: &str,
+    stream_name: Option<&str>,
+    serial: &str,
+) -> String {
+    if let Some(name) = cached_friendly.map(str::trim).filter(|s| !s.is_empty()) {
+        return name.to_string();
+    }
+    if let Some(name) = stream_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return name.to_string();
+    }
+    let fallback = fallback_name.trim();
+    if !fallback.is_empty() {
+        fallback.to_string()
+    } else {
+        serial.to_string()
+    }
 }
 
 pub fn sdk_int(adb: &Path, serial: &str) -> Result<u32> {
@@ -263,4 +350,47 @@ pub fn push_server(adb: &Path, serial: &str, local: &Path) -> Result<()> {
     )?;
     adb_cache().lock().pushed_server.insert(serial.to_string());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{choose_session_name, parse_friendly_name_output};
+
+    #[test]
+    fn parse_friendly_name_prefers_marketname_then_global_device_name() {
+        assert_eq!(
+            parse_friendly_name_output("\n\n\n\n\nRedmi Note 12 Turbo\n\n"),
+            Some("Redmi Note 12 Turbo".into())
+        );
+        assert_eq!(
+            parse_friendly_name_output("Xiaomi 14 Pro\n\n\n\n\nMy Phone\n"),
+            Some("Xiaomi 14 Pro".into())
+        );
+        assert_eq!(
+            parse_friendly_name_output("\nnull\nunknown\nSecurityException: denied\nGalaxy S24\n"),
+            Some("Galaxy S24".into())
+        );
+        assert_eq!(parse_friendly_name_output("\nnull\nunknown\n"), None);
+    }
+
+    #[test]
+    fn choose_session_name_keeps_friendly_name_over_raw_scrcpy_model() {
+        assert_eq!(
+            choose_session_name(
+                Some("Redmi Note 12 Turbo"),
+                "Redmi Note 12 Turbo",
+                Some("23049RAD8C"),
+                "2da16aee"
+            ),
+            "Redmi Note 12 Turbo"
+        );
+        assert_eq!(
+            choose_session_name(None, "23049RAD8C", Some("Pixel 8 Pro"), "abc123"),
+            "Pixel 8 Pro"
+        );
+        assert_eq!(
+            choose_session_name(None, "23049RAD8C", Some(""), "abc123"),
+            "23049RAD8C"
+        );
+    }
 }

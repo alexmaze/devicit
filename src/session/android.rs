@@ -131,10 +131,14 @@ pub(super) fn connect_android_once(
     video.set_read_timeout(Some(Duration::from_secs(5)))?;
 
     let mut video_reader = video;
-    let name = match protocol::read_device_name(&mut video_reader) {
-        Ok(name) if !name.is_empty() => name,
-        _ => fallback_name,
-    };
+    let stream_name = protocol::read_device_name(&mut video_reader).ok();
+    let cached_friendly = adb::cached_friendly_name(serial);
+    let name = adb::choose_session_name(
+        cached_friendly.as_deref(),
+        &fallback_name,
+        stream_name.as_deref(),
+        serial,
+    );
     let codec = protocol::read_codec_id(&mut video_reader).inspect_err(|_| {
         let _ = child.kill();
         let _ = child.wait();
