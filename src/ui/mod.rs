@@ -185,8 +185,29 @@ fn initial_bounds(cx: &App, prefs: &Prefs) -> Bounds<Pixels> {
         .map(|d| (d.bounds().size.height * 0.78).clamp(px(640.), px(880.)))
         .unwrap_or(px(800.));
     let video_h = (height - px(TITLEBAR_HEIGHT + FOOTER_HEIGHT)).max(px(400.));
-    let width = (video_h * 0.45 + px(RAIL_WIDTH)).clamp(px(360.), px(520.));
+    let width = (video_h * DEFAULT_PANE_ASPECT + px(RAIL_WIDTH)).clamp(px(360.), px(520.));
     Bounds::centered(None, size(width, height), cx)
+}
+
+const MIN_PANE_ASPECT: f32 = 0.25;
+const MAX_PANE_ASPECT: f32 = 4.0;
+const DEFAULT_PANE_ASPECT: f32 = 0.45;
+
+fn pane_aspect(frame_w: u32, frame_h: u32) -> f32 {
+    if frame_w > 0 && frame_h > 0 {
+        (frame_w as f32 / frame_h as f32).clamp(MIN_PANE_ASPECT, MAX_PANE_ASPECT)
+    } else {
+        DEFAULT_PANE_ASPECT
+    }
+}
+
+fn pane_flex_grow(aspect: f32) -> f32 {
+    // In CSS Flexbox / Taffy, when sum(flex_grow) < 1.0, free space is multiplied
+    // by that sum and the remainder stays empty (e.g. a single 9:20 phone with
+    // aspect 0.45 only receives 45% of the video width). Scaling by 1 / MIN_PANE_ASPECT
+    // guarantees flex_grow >= 1.0 even for a single narrow pane while preserving exact
+    // aspect-ratio proportions across multiple panes.
+    (aspect / MIN_PANE_ASPECT).max(1.0)
 }
 
 struct ToastMsg {
@@ -2482,9 +2503,8 @@ impl DevicitApp {
         let aspect = self
             .panes
             .get(serial)
-            .filter(|p| p.frame_w > 0 && p.frame_h > 0)
-            .map(|p| (p.frame_w as f32 / p.frame_h as f32).clamp(0.25, 4.0))
-            .unwrap_or(0.45);
+            .map(|p| pane_aspect(p.frame_w, p.frame_h))
+            .unwrap_or(DEFAULT_PANE_ASPECT);
         let fixed_chrome = RAIL_WIDTH + if split { 1.0 } else { 0.0 };
 
         div()
@@ -2499,7 +2519,7 @@ impl DevicitApp {
             })
             .when(locked_width.is_none(), |el| {
                 el.flex_basis(px(fixed_chrome))
-                    .flex_grow(aspect)
+                    .flex_grow(pane_flex_grow(aspect))
                     .flex_shrink(1.0)
                     .min_w_0()
             })
@@ -3805,5 +3825,32 @@ impl DevicitApp {
                 },
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_PANE_ASPECT, MIN_PANE_ASPECT, pane_aspect, pane_flex_grow};
+
+    #[test]
+    fn single_portrait_pane_flex_grow_fills_full_free_space() {
+        let aspect = pane_aspect(576, 1280);
+        assert!(aspect < 1.0);
+        assert!(pane_flex_grow(aspect) >= 1.0);
+        assert!(pane_flex_grow(pane_aspect(0, 0)) >= 1.0);
+        assert!(pane_flex_grow(MIN_PANE_ASPECT) >= 1.0);
+        assert!(pane_flex_grow(DEFAULT_PANE_ASPECT) >= 1.0);
+    }
+
+    #[test]
+    fn multi_pane_flex_grow_preserves_aspect_ratio_proportions() {
+        let portrait = pane_aspect(1080, 2400);
+        let landscape = pane_aspect(2400, 1080);
+        let grow_p = pane_flex_grow(portrait);
+        let grow_l = pane_flex_grow(landscape);
+        assert!(grow_p + grow_l >= 1.0);
+        let expected_ratio = landscape / portrait;
+        let actual_ratio = grow_l / grow_p;
+        assert!((actual_ratio - expected_ratio).abs() < 1e-5);
     }
 }
