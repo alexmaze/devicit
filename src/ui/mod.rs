@@ -17,7 +17,12 @@ use gpui::{
     Transformation, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div, point,
     prelude::*, px, radians, relative, rgba, size, svg,
 };
-use objc2_app_kit::{NSCursor, NSFloatingWindowLevel, NSNormalWindowLevel, NSView};
+use objc2::Message;
+use objc2_app_kit::{
+    NSCursor, NSFloatingWindowLevel, NSNormalWindowLevel, NSView, NSViewLayerContentsPlacement,
+};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_quartz_core::CATransaction;
 use raw_window_handle::RawWindowHandle;
 
 use crate::control::{self, ACTION_DOWN, ACTION_MOVE, ACTION_UP, KEYCODE_HOME};
@@ -105,6 +110,34 @@ fn apply_always_on_top(window: &Window, enabled: bool) {
     }
 }
 
+fn configure_window_layer_placement(window: &Window) {
+    let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: `AppKitWindowHandle::ns_view` points to the live `GPUIView` owned by
+    // `window`, and GPUI invokes window callbacks on the macOS main thread.
+    // Anchoring layer contents to TopLeft prevents AppKit's default
+    // `ScaleAxesIndependently` placement from squishing wide multi-pane textures
+    // during shrink resizes.
+    unsafe {
+        let ns_view = appkit.ns_view.cast::<NSView>().as_ref();
+        ns_view.setLayerContentsPlacement(NSViewLayerContentsPlacement::TopLeft);
+    }
+}
+
+fn top_left_anchored_frame(
+    cur_origin: (f64, f64),
+    cur_size: (f64, f64),
+    target_size: (f64, f64),
+) -> ((f64, f64), (f64, f64)) {
+    let origin_x = cur_origin.0;
+    let origin_y = cur_origin.1 + cur_size.1 - target_size.1;
+    ((origin_x, origin_y), target_size)
+}
+
 pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
@@ -142,7 +175,7 @@ pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(320.), px(480.))),
+            window_min_size: Some(size(px(WINDOW_MIN_WIDTH), px(WINDOW_MIN_HEIGHT))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Devicit".into()),
                 appears_transparent: true,
@@ -153,6 +186,7 @@ pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
         move |window, cx| {
             window.set_window_title("Devicit");
             apply_always_on_top(window, prefs.always_on_top);
+            configure_window_layer_placement(window);
             let fast_tick = Arc::new(AtomicBool::new(false));
             let view = cx.new(|cx| {
                 DevicitApp::new(handle, updater, prefs, fast_tick.clone(), window, cx)
@@ -202,7 +236,10 @@ fn initial_bounds(cx: &App, prefs: &Prefs) -> Bounds<Pixels> {
         if let Some(geom) = &prefs.window {
             return Bounds {
                 origin: point(px(geom.x), px(geom.y)),
-                size: size(px(geom.width.max(320.)), px(geom.height.max(480.))),
+                size: size(
+                    px(geom.width.max(WINDOW_MIN_WIDTH)),
+                    px(geom.height.max(WINDOW_MIN_HEIGHT)),
+                ),
             };
         }
     }
@@ -215,6 +252,8 @@ fn initial_bounds(cx: &App, prefs: &Prefs) -> Bounds<Pixels> {
     Bounds::centered(None, size(width, height), cx)
 }
 
+const WINDOW_MIN_WIDTH: f32 = 320.0;
+const WINDOW_MIN_HEIGHT: f32 = 480.0;
 const MIN_PANE_ASPECT: f32 = 0.25;
 const MAX_PANE_ASPECT: f32 = 4.0;
 const DEFAULT_PANE_ASPECT: f32 = 0.45;
@@ -406,6 +445,8 @@ struct DevicitApp {
     layout_serials: Vec<String>,
     layout_request: Option<Vec<String>>,
     pending_layout: Option<PendingLayout>,
+    resize_gen: Rc<Cell<u64>>,
+    window_closed: Rc<Cell<bool>>,
     locked_pane_widths: HashMap<String, f32>,
     closing_serials: HashSet<String>,
     close_status: Option<String>,
@@ -438,6 +479,7 @@ impl DevicitApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let quit = cx.on_app_quit(|this, _| {
+            this.window_closed.set(true);
             this.set_system_cursor_hidden(false);
             if this.pending_geom_save.take().is_some() {
                 let _ = this.prefs.save_window_geom();
@@ -495,6 +537,8 @@ impl DevicitApp {
             layout_serials: Vec::new(),
             layout_request: None,
             pending_layout: None,
+            resize_gen: Rc::new(Cell::new(0)),
+            window_closed: Rc::new(Cell::new(false)),
             locked_pane_widths: HashMap::new(),
             closing_serials: HashSet::new(),
             close_status: None,
@@ -1190,9 +1234,9 @@ impl DevicitApp {
         let any_landscape = panes.iter().any(|(w, h)| *w as f32 / *h as f32 > 1.0);
 
         let mut target_h =
-            f32::from(cur.height).clamp(if any_landscape { 420.0 } else { 520.0 }, max_h);
+            f32::from(cur.height).clamp(if any_landscape { WINDOW_MIN_HEIGHT } else { 520.0 }, max_h);
         if any_landscape && target_h > max_h * 0.68 {
-            target_h = (max_h * 0.64).max(460.0);
+            target_h = (max_h * 0.64).max(WINDOW_MIN_HEIGHT);
         }
         let mut video_h = (target_h - chrome_h).max(240.0);
         let rails = RAIL_WIDTH * panes.len() as f32 + panes.len().saturating_sub(1) as f32;
@@ -1207,11 +1251,13 @@ impl DevicitApp {
             let video_budget = (target_w - rails).max(160.0);
             let aspect_sum: f32 = panes.iter().map(|(w, h)| *w as f32 / *h as f32).sum();
             video_h = (video_budget / aspect_sum.max(0.1)).max(240.0);
-            target_h = (video_h + chrome_h).round().clamp(360.0, max_h);
+            target_h = (video_h + chrome_h)
+                .round()
+                .clamp(WINDOW_MIN_HEIGHT, max_h);
         }
-        let min_w = (280.0 * panes.len() as f32).min(max_w).max(320.0);
+        let min_w = (280.0 * panes.len() as f32).min(max_w).max(WINDOW_MIN_WIDTH);
         target_w = target_w.round().clamp(min_w, max_w);
-        target_h = target_h.round().clamp(360.0, max_h);
+        target_h = target_h.round().clamp(WINDOW_MIN_HEIGHT, max_h);
         Some((target_w, target_h))
     }
 
@@ -1226,13 +1272,82 @@ impl DevicitApp {
         (width, height)
     }
 
+    fn schedule_window_resize(
+        &self,
+        window: &mut Window,
+        target_w: f32,
+        target_h: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let next_gen = self.resize_gen.get().wrapping_add(1);
+        self.resize_gen.set(next_gen);
+
+        let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
+            window.resize(size(px(target_w), px(target_h)));
+            return;
+        };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            window.resize(size(px(target_w), px(target_h)));
+            return;
+        };
+        // SAFETY: `AppKitWindowHandle::ns_view` points to the live `GPUIView` on the main thread.
+        // Retaining both `NSView` and `NSWindow` keeps the Objective-C objects valid until the
+        // foreground task runs.
+        let (ns_view, ns_window) = unsafe {
+            let view_ref = appkit.ns_view.cast::<NSView>().as_ref();
+            let Some(win) = view_ref.window() else {
+                window.resize(size(px(target_w), px(target_h)));
+                return;
+            };
+            (view_ref.retain(), win)
+        };
+
+        let resize_gen = self.resize_gen.clone();
+        let window_closed = self.window_closed.clone();
+        cx.foreground_executor()
+            .spawn(async move {
+                if resize_gen.get() != next_gen || window_closed.get() || !ns_window.isVisible() {
+                    return;
+                }
+                let cur_frame = ns_window.frame();
+                let target_frame_size = ns_window
+                    .frameRectForContentRect(NSRect::new(
+                        NSPoint::new(0.0, 0.0),
+                        NSSize::new(target_w as f64, target_h as f64),
+                    ))
+                    .size;
+                let ((origin_x, origin_y), (frame_w, frame_h)) = top_left_anchored_frame(
+                    (cur_frame.origin.x, cur_frame.origin.y),
+                    (cur_frame.size.width, cur_frame.size.height),
+                    (target_frame_size.width, target_frame_size.height),
+                );
+                let new_frame = NSRect::new(
+                    NSPoint::new(origin_x, origin_y),
+                    NSSize::new(frame_w, frame_h),
+                );
+
+                // Commit the window frame change and GPUI's transactional Metal presentation
+                // inside one CoreAnimation transaction, before returning to the runloop where
+                // CADisplayLink could otherwise steal `invalidator.dirty` asynchronously.
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                ns_window.setFrame_display(new_frame, true);
+                if let Some(layer) = ns_view.layer() {
+                    layer.setNeedsDisplay();
+                    layer.displayIfNeeded();
+                }
+                CATransaction::commit();
+            })
+            .detach();
+    }
+
     fn fit_window_to_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending_layout.is_some() || self.layout_request.is_some() {
             return;
         }
         if let Some((target_w, target_h)) = self.target_window_size(&self.layout_serials, window, cx)
         {
-            window.resize(size(px(target_w), px(target_h)));
+            self.schedule_window_resize(window, target_w, target_h, cx);
         }
     }
 
@@ -1342,7 +1457,7 @@ impl DevicitApp {
         if self.locked_pane_widths.is_empty() {
             self.lock_layout_widths(window);
         }
-        window.resize(size(px(target_w), px(target_h)));
+        self.schedule_window_resize(window, target_w, target_h, cx);
         self.pending_layout = Some(PendingLayout {
             serials: target,
             target_w,
@@ -3041,6 +3156,7 @@ impl DevicitApp {
                     .bg(theme::bg_surface())
                     .hover(|s| s.bg(theme::bg_hover()))
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
                         this.hide_pane(&serial_hide, window, cx);
                     }))
                     .child(
@@ -4372,7 +4488,7 @@ mod tests {
 
     use super::{
         ConnectingUiState, DEFAULT_PANE_ASPECT, DevicitApp, MIN_PANE_ASPECT, pane_aspect,
-        pane_flex_grow,
+        pane_flex_grow, top_left_anchored_frame,
     };
 
     #[test]
@@ -4436,5 +4552,28 @@ mod tests {
             gpui::Bounds::default(),
             inside
         ));
+    }
+
+    #[test]
+    fn top_left_anchored_frame_preserves_top_left_across_shrink_grow_and_height_change() {
+        // Width shrink (2 panes -> 1 pane), height unchanged: origin stays fixed.
+        let (origin, size) =
+            top_left_anchored_frame((120.0, 200.0), (720.0, 800.0), (360.0, 800.0));
+        assert_eq!(origin, (120.0, 200.0));
+        assert_eq!(size, (360.0, 800.0));
+
+        // Width grow (1 pane -> 2 panes), height unchanged: origin stays fixed.
+        let (origin, size) =
+            top_left_anchored_frame((120.0, 200.0), (360.0, 800.0), (720.0, 800.0));
+        assert_eq!(origin, (120.0, 200.0));
+        assert_eq!(size, (720.0, 800.0));
+
+        // Height shrink/grow: AppKit bottom-left origin shifts so top edge (origin.y + height) stays pinned.
+        let (origin, size) =
+            top_left_anchored_frame((120.0, 200.0), (720.0, 800.0), (360.0, 620.0));
+        assert_eq!(origin.0, 120.0);
+        assert_eq!(origin.1 + size.1, 200.0 + 800.0);
+        assert_eq!(origin.1, 380.0);
+        assert_eq!(size, (360.0, 620.0));
     }
 }

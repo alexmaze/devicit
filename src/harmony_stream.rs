@@ -394,7 +394,7 @@ async fn start_with_server(
     } else {
         hdc::param(hdc_path, serial, "const.product.name")
             .ok()
-            .filter(|s| !s.is_empty())
+            .or_else(|| hdc::param(hdc_path, serial, "const.product.model").ok())
             .unwrap_or_else(|| fallback_name.to_string())
     };
 

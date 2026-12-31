@@ -164,9 +164,27 @@ pub fn fport_rm(hdc: &Path, serial: &str, local: &str, remote: &str) -> Result<(
     Ok(())
 }
 
+pub fn parse_param_output(output: &str) -> Option<String> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("[fail]")
+        || lower.starts_with("[error]")
+        || lower.contains("[fail]")
+        || lower.contains("fail")
+        || lower.contains("not found")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 pub fn param(hdc: &Path, serial: &str, key: &str) -> Result<String> {
     let out = shell(hdc, serial, &format!("param get {key}"))?;
-    Ok(out.trim().to_string())
+    parse_param_output(&out)
+        .ok_or_else(|| anyhow::anyhow!("hdc param get {key} 无效响应: {}", out.trim()))
 }
 
 #[cfg(test)]
@@ -187,5 +205,23 @@ mod tests {
         assert!(parse_targets("[Empty]\n").is_empty());
         let devices = parse_targets("ABC USB Unauthorized localhost\n");
         assert_eq!(devices[0].state, TargetState::Unauthorized);
+    }
+
+    #[test]
+    fn parse_param_output_rejects_hdc_failures_and_keeps_valid_names() {
+        assert_eq!(
+            parse_param_output("[Fail][E000004]:The communication channel is closed\n"),
+            None
+        );
+        assert_eq!(
+            parse_param_output("Get parameter \"const.product.name\" fail\n"),
+            None
+        );
+        assert_eq!(parse_param_output("   \n"), None);
+        assert_eq!(
+            parse_param_output("HUAWEI Mate 60 Pro\n"),
+            Some("HUAWEI Mate 60 Pro".into())
+        );
+        assert_eq!(parse_param_output("ALN-AL00\r\n"), Some("ALN-AL00".into()));
     }
 }

@@ -19,6 +19,10 @@
   </a>
 </p>
 
+<p align="center">
+  <img src="assets/screenshot.png" width="880" alt="Devicit 同窗展示 Android、iOS 与 HarmonyOS NEXT 设备投屏" />
+</p>
+
 ---
 
 ## 核心特性

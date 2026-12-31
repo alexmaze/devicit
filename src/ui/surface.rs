@@ -3,12 +3,12 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    Bounds, Context, DevicePixels, IntoElement, ObjectFit, ParentElement, Pixels, Render, Rgba,
-    Styled, Window, div, prelude::*, px, rgb, size,
+    BoxShadow, Bounds, Context, DevicePixels, Hsla, IntoElement, ObjectFit, ParentElement, Pixels,
+    Render, Rgba, Styled, Window, div, hsla, prelude::*, px, rgb, size,
 };
 
 use crate::decoder::{DecodedFrame, PixelBuffer};
-use crate::overlay::{CrosshairGeom, CrosshairSnapshot, SharedPointerState, geom_for_short_side};
+use crate::overlay::{CrosshairSnapshot, SharedPointerState, geom_for_short_side};
 use crate::theme;
 
 /// Dedicated GPUI Entity for rendering only the video surface and optional GPU-primitive crosshair.
@@ -131,7 +131,8 @@ impl Render for VideoSurfaceView {
     }
 }
 
-/// Renders the crosshair using GPU-native rounded quads/borders (zero CPU `PathBuilder` tessellation).
+/// Renders the modern frosted touch ring using GPU-native rounded quads, borders, and shadows
+/// (zero CPU `PathBuilder` tessellation).
 fn render_gpu_crosshair(bounds: Bounds<Pixels>, snapshot: CrosshairSnapshot) -> impl IntoElement {
     let width = f32::from(bounds.size.width);
     let height = f32::from(bounds.size.height);
@@ -141,66 +142,129 @@ fn render_gpu_crosshair(bounds: Bounds<Pixels>, snapshot: CrosshairSnapshot) -> 
     let geom = geom_for_short_side(width.min(height));
     let cx = f32::from(bounds.origin.x) + snapshot.norm_x * width;
     let cy = f32::from(bounds.origin.y) + snapshot.norm_y * height;
-    let stroke = if snapshot.highlighted {
-        geom.stroke * 1.28
-    } else {
-        geom.stroke
-    };
-    let mut color = if snapshot.highlighted {
-        rgb(0xff5a47)
-    } else {
-        rgb(0xf4f5f7)
-    };
-    color.a = 1.0;
-    let mut outline = rgb(0x101114);
-    outline.a = 0.92;
-    let outline_stroke = stroke + geom.outline;
 
-    let mut layer = div()
-        .absolute()
-        .inset_0()
-        .child(ring_quad(cx, cy, geom.ring_r, outline_stroke, outline))
-        .child(disk_quad(cx, cy, geom.center_r + geom.outline * 0.5, outline))
-        .child(arm_h(cx - geom.arm_len, cx - geom.gap, cy, outline_stroke, outline))
-        .child(arm_h(cx + geom.gap, cx + geom.arm_len, cy, outline_stroke, outline))
-        .child(arm_v(cx, cy - geom.arm_len, cy - geom.gap, outline_stroke, outline))
-        .child(arm_v(cx, cy + geom.gap, cy + geom.arm_len, outline_stroke, outline))
-        .child(ring_quad(cx, cy, geom.ring_r, stroke, color))
-        .child(disk_quad(cx, cy, geom.center_r, color))
-        .child(arm_h(cx - geom.arm_len, cx - geom.gap, cy, stroke, color))
-        .child(arm_h(cx + geom.gap, cx + geom.arm_len, cy, stroke, color))
-        .child(arm_v(cx, cy - geom.arm_len, cy - geom.gap, stroke, color))
-        .child(arm_v(cx, cy + geom.gap, cy + geom.arm_len, stroke, color));
+    let active = snapshot.active.clamp(0.0, 1.0);
+    let ring_r = geom.active_ring_radius(active);
+    let center_r = geom.active_center_radius(active);
+    let stroke = geom.active_stroke(active);
+    let outer_r = ring_r + stroke * 0.5;
+
+    let idle_rgb = rgb(0xffffff);
+    let active_rgb = rgb(0xff5a5f);
+    let tint = lerp_rgba(idle_rgb, active_rgb, active);
+
+    let fill_color = with_alpha(tint, lerp(0.18, 0.22, active));
+    let border_color = with_alpha(tint, lerp(0.94, 0.98, active));
+    let dot_color = with_alpha(tint, lerp(0.96, 1.0, active));
+    let contrast_color = with_alpha(rgb(0x0b0c10), lerp(0.24, 0.08, active));
+
+    let mut ring_shadows = Vec::with_capacity(2);
+    ring_shadows.push(
+        BoxShadow::new(
+            px(0.),
+            px(geom.shadow_offset_y),
+            hsla(0., 0., 0., lerp(0.16, 0.07, active)),
+        )
+        .blur_radius(px(geom.shadow_blur)),
+    );
+    if active > 0.005 {
+        ring_shadows.push(
+            BoxShadow::new(
+                px(0.),
+                px(0.),
+                Hsla::from(with_alpha(active_rgb, 0.36 * active)),
+            )
+            .blur_radius(px(geom.glow_blur))
+            .spread_radius(px(0.5 * geom.scale)),
+        );
+    }
+
+    let dot_shadows = vec![
+        BoxShadow::new(
+            px(0.),
+            px(0.5 * geom.scale),
+            hsla(0., 0., 0., lerp(0.32, 0.14, active)),
+        )
+        .blur_radius(px(2.5 * geom.scale)),
+    ];
+
+    let mut layer = div().absolute().inset_0();
 
     if let Some(pulse) = snapshot.pulse {
-        layer = add_pulse_rings(layer, cx, cy, geom, stroke, outline_stroke, color, outline, pulse);
+        let (pr, ps, pa) = geom.pulse_state(pulse);
+        if pa > 0.005 {
+            layer = layer.child(ring_quad(cx, cy, pr, ps, with_alpha(active_rgb, pa)));
+        }
     }
-    layer.into_any_element()
+
+    let contrast_r = outer_r + geom.contrast_stroke * 0.5;
+    layer
+        .child(touch_ring_quad(
+            cx,
+            cy,
+            ring_r,
+            stroke,
+            fill_color,
+            border_color,
+            ring_shadows,
+        ))
+        .child(ring_quad(
+            cx,
+            cy,
+            contrast_r,
+            geom.contrast_stroke,
+            contrast_color,
+        ))
+        .child(disk_quad(cx, cy, center_r, dot_color, dot_shadows))
+        .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn add_pulse_rings(
-    layer: gpui::Div,
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t.clamp(0.0, 1.0)
+}
+
+fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
+fn with_alpha(mut color: Rgba, alpha: f32) -> Rgba {
+    color.a = alpha.clamp(0.0, 1.0);
+    color
+}
+
+fn touch_ring_quad(
     cx: f32,
     cy: f32,
-    geom: CrosshairGeom,
+    radius: f32,
     stroke: f32,
-    outline_stroke: f32,
-    mut color: Rgba,
-    mut outline: Rgba,
-    pulse: f32,
-) -> gpui::Div {
-    let radius = geom.pulse_radius(pulse);
-    let fade = (1.0 - pulse.clamp(0.0, 1.0)).powf(1.15);
-    outline.a = fade * 0.9;
-    color.a = fade;
-    layer
-        .child(ring_quad(cx, cy, radius, outline_stroke, outline))
-        .child(ring_quad(cx, cy, radius, stroke, color))
+    fill: Rgba,
+    border: Rgba,
+    shadows: Vec<BoxShadow>,
+) -> impl IntoElement {
+    let bw = stroke.max(1.0);
+    let diameter = radius * 2.0 + bw;
+    let half = diameter * 0.5;
+    div()
+        .absolute()
+        .left(px(cx - half))
+        .top(px(cy - half))
+        .w(px(diameter))
+        .h(px(diameter))
+        .rounded_full()
+        .bg(fill)
+        .border(px(bw))
+        .border_color(border)
+        .shadow(shadows)
 }
 
 fn ring_quad(cx: f32, cy: f32, radius: f32, stroke: f32, color: Rgba) -> impl IntoElement {
-    let bw = stroke.max(1.0);
+    let bw = stroke.max(0.75);
     let diameter = radius * 2.0 + bw;
     let half = diameter * 0.5;
     div()
@@ -214,8 +278,14 @@ fn ring_quad(cx: f32, cy: f32, radius: f32, stroke: f32, color: Rgba) -> impl In
         .border_color(color)
 }
 
-fn disk_quad(cx: f32, cy: f32, radius: f32, color: Rgba) -> impl IntoElement {
-    let d = (radius * 2.0).max(2.0);
+fn disk_quad(
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    color: Rgba,
+    shadows: Vec<BoxShadow>,
+) -> impl IntoElement {
+    let d = (radius * 2.0).max(3.0);
     div()
         .absolute()
         .left(px(cx - d * 0.5))
@@ -224,34 +294,5 @@ fn disk_quad(cx: f32, cy: f32, radius: f32, color: Rgba) -> impl IntoElement {
         .h(px(d))
         .rounded_full()
         .bg(color)
-}
-
-fn arm_h(x0: f32, x1: f32, cy: f32, thickness: f32, color: Rgba) -> impl IntoElement {
-    let t = thickness.max(1.0);
-    let pad = t * 0.5;
-    let left = x0.min(x1) - pad;
-    let width = (x1 - x0).abs() + t;
-    div()
-        .absolute()
-        .left(px(left))
-        .top(px(cy - pad))
-        .w(px(width))
-        .h(px(t))
-        .rounded_full()
-        .bg(color)
-}
-
-fn arm_v(cx: f32, y0: f32, y1: f32, thickness: f32, color: Rgba) -> impl IntoElement {
-    let t = thickness.max(1.0);
-    let pad = t * 0.5;
-    let top = y0.min(y1) - pad;
-    let height = (y1 - y0).abs() + t;
-    div()
-        .absolute()
-        .left(px(cx - pad))
-        .top(px(top))
-        .w(px(t))
-        .h(px(height))
-        .rounded_full()
-        .bg(color)
+        .shadow(shadows)
 }

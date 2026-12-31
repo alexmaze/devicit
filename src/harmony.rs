@@ -210,23 +210,16 @@ fn inspect_target(hdc: &Path, target: &HdcTarget) -> MirrorDevice {
     if let Some((name, detail)) = device_cache().lock().info.get(&target.serial).cloned() {
         return MirrorDevice::from_hdc(target, name, detail);
     }
+    let model = hdc::param(hdc, &target.serial, "const.product.model").ok();
     let name = hdc::param(hdc, &target.serial, "const.product.name")
         .ok()
-        .filter(|s| !s.is_empty() && !s.contains("fail"))
-        .or_else(|| {
-            hdc::param(hdc, &target.serial, "const.product.model")
-                .ok()
-                .filter(|s| !s.is_empty())
-        })
+        .or_else(|| model.clone())
         .unwrap_or_else(|| "HarmonyOS 设备".into());
-    let model = hdc::param(hdc, &target.serial, "const.product.model")
-        .unwrap_or_default();
-    let detail = if model.is_empty() {
-        target.serial.clone()
-    } else {
-        format!("{model} · {}", target.serial)
+    let detail = match &model {
+        Some(model) => format!("{model} · {}", target.serial),
+        None => target.serial.clone(),
     };
-    if name != "HarmonyOS 设备" || !model.is_empty() {
+    if name != "HarmonyOS 设备" || model.is_some() {
         device_cache()
             .lock()
             .info
