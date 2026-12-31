@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, Context, DevicePixels, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render,
-    ScrollEvent, SharedString, Styled, Subscription, TitlebarOptions, Transformation, Window,
-    WindowBounds, WindowControlArea, WindowOptions, actions, div, point, prelude::*, px, radians,
-    relative, rgba, size, svg,
+    HoverListenerMode, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
+    Point, Render, ScrollEvent, SharedString, Styled, Subscription, TitlebarOptions,
+    Transformation, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div, point,
+    prelude::*, px, radians, relative, rgba, size, svg,
 };
-use objc2_app_kit::NSCursor;
+use objc2_app_kit::{NSCursor, NSFloatingWindowLevel, NSNormalWindowLevel, NSView};
+use raw_window_handle::RawWindowHandle;
 
 use crate::control::{self, ACTION_DOWN, ACTION_MOVE, ACTION_UP, KEYCODE_HOME};
 use crate::device::{DeviceState, MirrorDevice, Platform};
@@ -46,6 +47,7 @@ actions!(
         ToggleAutoUpdateCheck,
         PickAdb,
         PickHdc,
+        ToggleAlwaysOnTop,
         ToggleIme,
         FitAspect,
         ToggleRecord,
@@ -61,7 +63,7 @@ actions!(
     ]
 );
 
-fn build_menus(auto_check: bool) -> [Menu; 1] {
+fn build_menus(auto_check: bool, always_on_top: bool) -> [Menu; 1] {
     [Menu::new("devicit").items([
         MenuItem::action("关于 devicit", About),
         MenuItem::action("检查更新…", CheckForUpdates),
@@ -70,6 +72,7 @@ fn build_menus(auto_check: bool) -> [Menu; 1] {
         MenuItem::action("选择 adb…", PickAdb),
         MenuItem::action("选择 hdc…", PickHdc),
         MenuItem::separator(),
+        MenuItem::action("窗口置顶", ToggleAlwaysOnTop).checked(always_on_top),
         MenuItem::action("贴合画面比例", FitAspect),
         MenuItem::action("中文输入栏", ToggleIme),
         MenuItem::action("显示点击标识", ToggleCrosshair),
@@ -78,6 +81,28 @@ fn build_menus(auto_check: bool) -> [Menu; 1] {
         MenuItem::separator(),
         MenuItem::action("退出", Quit),
     ])]
+}
+
+fn apply_always_on_top(window: &Window, enabled: bool) {
+    let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    let level = if enabled {
+        NSFloatingWindowLevel
+    } else {
+        NSNormalWindowLevel
+    };
+    // SAFETY: `AppKitWindowHandle::ns_view` points to the live `NSView` owned by
+    // `window`, and GPUI invokes window callbacks on the macOS main thread.
+    unsafe {
+        let ns_view = appkit.ns_view.cast::<NSView>().as_ref();
+        if let Some(ns_window) = ns_view.window() {
+            ns_window.setLevel(level);
+        }
+    }
 }
 
 pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
@@ -95,7 +120,7 @@ pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
         KeyBinding::new("cmd-shift-down", VolDown, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.set_menus(build_menus(prefs.update.auto_check));
+    cx.set_menus(build_menus(prefs.update.auto_check, prefs.always_on_top));
 
     let handle = session::spawn(prefs.clone());
     let updater = UpdateHandle::spawn(prefs.clone(), handle.wake_sender());
@@ -127,6 +152,7 @@ pub fn open(cx: &mut App, prefs: Prefs, activate_rx: Receiver<()>) {
         },
         move |window, cx| {
             window.set_window_title("Devicit");
+            apply_always_on_top(window, prefs.always_on_top);
             let fast_tick = Arc::new(AtomicBool::new(false));
             let view = cx.new(|cx| {
                 DevicitApp::new(handle, updater, prefs, fast_tick.clone(), window, cx)
@@ -389,6 +415,8 @@ struct DevicitApp {
     error: String,
     toast: Option<ToastMsg>,
     add_picker_open: bool,
+    add_picker_bounds: Rc<Cell<Bounds<Pixels>>>,
+    update_panel_bounds: Rc<Cell<Bounds<Pixels>>>,
     pending_focus_ime: Option<String>,
     pending_focus_video: Option<String>,
     pending_fit: bool,
@@ -476,6 +504,8 @@ impl DevicitApp {
             error: String::new(),
             toast: None,
             add_picker_open: false,
+            add_picker_bounds: Rc::new(Cell::new(Bounds::default())),
+            update_panel_bounds: Rc::new(Cell::new(Bounds::default())),
             pending_focus_ime: None,
             pending_focus_video: None,
             pending_fit: false,
@@ -734,8 +764,10 @@ impl DevicitApp {
 
         let next_phase = self.updater.phase();
         if next_phase != self.update_phase {
-            if matches!(next_phase, UpdatePhase::Idle) {
+            if matches!(next_phase, UpdatePhase::Idle) && self.update_panel_open {
                 self.update_panel_open = false;
+                self.update_panel_bounds.set(Bounds::default());
+                self.sync_hover_if_active(window, cx);
             }
             self.update_phase = next_phase;
             dirty = true;
@@ -778,6 +810,8 @@ impl DevicitApp {
                     self.devices = devices;
                     if self.add_picker_open && self.hidden_ready_devices().is_empty() {
                         self.add_picker_open = false;
+                        self.add_picker_bounds.set(Bounds::default());
+                        self.sync_hover_if_active(window, cx);
                     }
                 }
                 UiEvent::Connecting {
@@ -1321,7 +1355,23 @@ impl DevicitApp {
         committed
     }
 
+    fn point_in_open_panel(open: bool, bounds: Bounds<Pixels>, pos: Point<Pixels>) -> bool {
+        open && bounds.size.width > px(0.) && bounds.size.height > px(0.) && bounds.contains(&pos)
+    }
+
+    fn pos_in_floating_panel(&self, pos: Point<Pixels>) -> bool {
+        Self::point_in_open_panel(self.add_picker_open, self.add_picker_bounds.get(), pos)
+            || Self::point_in_open_panel(
+                self.update_panel_open,
+                self.update_panel_bounds.get(),
+                pos,
+            )
+    }
+
     fn pane_at_video(&self, pos: Point<Pixels>) -> Option<String> {
+        if self.pos_in_floating_panel(pos) {
+            return None;
+        }
         for serial in &self.layout_serials {
             if let Some(pane) = self.panes.get(serial) {
                 if pane.video_bounds.get().contains(&pos) {
@@ -1330,6 +1380,33 @@ impl DevicitApp {
             }
         }
         None
+    }
+
+    fn clear_pointer_hover(&mut self, cx: &mut Context<Self>) {
+        for serial in self.layout_serials.clone() {
+            if let Some(pane) = self.panes.get_mut(&serial) {
+                if !pane.crosshair_enabled || pane.dragging {
+                    continue;
+                }
+                let prev = pane.pointer.version();
+                pane.pointer.set_hover(None);
+                if pane.pointer.version() != prev {
+                    pane.surface_view.update(cx, |_, cx| cx.notify());
+                }
+            }
+        }
+        self.sync_system_cursor();
+    }
+
+    fn sync_hover_if_active(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.any_crosshair() {
+            return;
+        }
+        if window.is_window_active() {
+            self.sync_pointer_hover(window.mouse_position(), cx);
+        } else {
+            self.set_system_cursor_hidden(false);
+        }
     }
 
     fn sync_pointer_hover(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
@@ -1432,6 +1509,20 @@ impl DevicitApp {
         } else {
             self.set_system_cursor_hidden(false);
         }
+    }
+
+    fn toggle_always_on_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.prefs.always_on_top;
+        self.prefs.always_on_top = next;
+        apply_always_on_top(window, next);
+        cx.set_menus(build_menus(self.prefs.update.auto_check, next));
+        let prefs_snapshot = self.prefs.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = prefs_snapshot.save_always_on_top();
+            })
+            .detach();
+        cx.notify();
     }
 
     fn toggle_crosshair(&mut self, serial: &str, window: &Window, cx: &mut Context<Self>) {
@@ -1681,6 +1772,13 @@ impl Render for DevicitApp {
             }
         }
 
+        if !self.add_picker_open {
+            self.add_picker_bounds.set(Bounds::default());
+        }
+        if !self.update_panel_open {
+            self.update_panel_bounds.set(Bounds::default());
+        }
+
         if window.is_window_active() {
             self.sync_system_cursor();
         } else {
@@ -1733,7 +1831,7 @@ impl Render for DevicitApp {
                 let next = !this.prefs.update.auto_check;
                 this.prefs.update.auto_check = next;
                 this.updater.set_auto_check(next);
-                cx.set_menus(build_menus(next));
+                cx.set_menus(build_menus(next, this.prefs.always_on_top));
                 let prefs_snapshot = this.prefs.clone();
                 cx.background_executor()
                     .spawn(async move {
@@ -1755,6 +1853,9 @@ impl Render for DevicitApp {
             }))
             .on_action(cx.listener(|_this, _: &PickHdc, window, cx| {
                 Self::schedule_pick_hdc(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAlwaysOnTop, window, cx| {
+                this.toggle_always_on_top(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleIme, _, cx| {
                 if let Some(serial) = this.focused_serial_or_first() {
@@ -1853,6 +1954,12 @@ impl DevicitApp {
             None
         };
         let update_pill = self.titlebar_update_pill(cx);
+        let always_on_top = self.prefs.always_on_top;
+        let pin_tip = if always_on_top {
+            "取消置顶"
+        } else {
+            "窗口置顶"
+        };
 
         div()
             .h(px(TITLEBAR_HEIGHT))
@@ -1926,6 +2033,44 @@ impl DevicitApp {
                         ),
                 )
             })
+            .child(
+                div()
+                    .id("titlebar-always-on-top")
+                    .w(px(24.))
+                    .h(px(24.))
+                    .flex_shrink_0()
+                    .rounded(px(6.))
+                    .border_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .when(always_on_top, |el| {
+                        el.bg(theme::accent_soft())
+                            .border_color(theme::accent_border())
+                            .hover(|s| s.bg(rgba(0x3b82f636)))
+                    })
+                    .when(!always_on_top, |el| {
+                        el.bg(theme::bg_surface())
+                            .border_color(rgba(0x00000000))
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .active(|s| s.bg(theme::bg_active()))
+                    })
+                    .tooltip(Tooltip::build(pin_tip, None))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_always_on_top(window, cx);
+                    }))
+                    .child(
+                        svg()
+                            .data(icons::PIN)
+                            .size(px(13.))
+                            .text_color(if always_on_top {
+                                theme::accent()
+                            } else {
+                                theme::text_secondary()
+                            }),
+                    ),
+            )
     }
 
     fn titlebar_connecting_pill(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -2078,6 +2223,52 @@ impl DevicitApp {
         Some(pill.into_any_element())
     }
 
+    fn floating_panel(
+        &self,
+        id: &'static str,
+        width: f32,
+        bounds_cell: Rc<Cell<Bounds<Pixels>>>,
+        content: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .absolute()
+            .top(px(TITLEBAR_HEIGHT + 6.))
+            .right(px(10.))
+            .w(px(width))
+            .occlude()
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                if !this.any_crosshair() {
+                    return;
+                }
+                if *hovered {
+                    this.clear_pointer_hover(cx);
+                } else {
+                    this.sync_hover_if_active(window, cx);
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some(serial) = this.dragging_serial.clone() {
+                    this.send_touch(&serial, ACTION_MOVE, ev.position, 1.0, true);
+                }
+                if this.any_crosshair() {
+                    this.clear_pointer_hover(cx);
+                }
+            }))
+            .child(
+                gpui::canvas(|_, _, _| (), move |bounds, _, _, _| {
+                    if bounds_cell.get() != bounds {
+                        bounds_cell.set(bounds);
+                    }
+                })
+                .absolute()
+                .inset_0(),
+            )
+            .child(content)
+    }
+
     fn update_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let any_recording = self.panes.values().any(|p| p.recording);
         let cur_ver = current_version_string();
@@ -2128,12 +2319,8 @@ impl DevicitApp {
             ),
         };
 
-        div()
-            .id("update-panel")
-            .absolute()
-            .top(px(TITLEBAR_HEIGHT + 6.))
-            .right(px(10.))
-            .w(px(288.))
+        let card = div()
+            .w_full()
             .p(px(12.))
             .rounded(px(10.))
             .bg(theme::bg_elevated())
@@ -2166,8 +2353,10 @@ impl DevicitApp {
                             .justify_center()
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::bg_hover()))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.update_panel_open = false;
+                                this.update_panel_bounds.set(Bounds::default());
+                                this.sync_hover_if_active(window, cx);
                                 cx.notify();
                             }))
                             .child(
@@ -2178,7 +2367,15 @@ impl DevicitApp {
                             ),
                     ),
             )
-            .child(body_el)
+            .child(body_el);
+
+        self.floating_panel(
+            "update-panel",
+            288.,
+            self.update_panel_bounds.clone(),
+            card,
+            cx,
+        )
     }
 
     fn update_panel_available(
@@ -2362,8 +2559,10 @@ impl DevicitApp {
                             .justify_center()
                             .text_size(px(11.5))
                             .text_color(theme::text_secondary())
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.update_panel_open = false;
+                                this.update_panel_bounds.set(Bounds::default());
+                                this.sync_hover_if_active(window, cx);
                                 cx.notify();
                             }))
                             .child("稍后提醒"),
@@ -2384,7 +2583,7 @@ impl DevicitApp {
                             .justify_center()
                             .text_size(px(11.5))
                             .text_color(theme::text_secondary())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.prefs.update.skipped_version = Some(skip_ver.clone());
                                 let prefs_snapshot = this.prefs.clone();
                                 cx.background_executor()
@@ -2394,6 +2593,8 @@ impl DevicitApp {
                                     .detach();
                                 this.updater.skip_version(skip_ver.clone());
                                 this.update_panel_open = false;
+                                this.update_panel_bounds.set(Bounds::default());
+                                this.sync_hover_if_active(window, cx);
                                 this.show_toast(format!("已跳过 v{skip_ver}"), false);
                                 cx.notify();
                             }))
@@ -2599,9 +2800,11 @@ impl DevicitApp {
                             .justify_center()
                             .text_size(px(11.5))
                             .text_color(theme::text_secondary())
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.updater.dismiss_failure();
                                 this.update_panel_open = false;
+                                this.update_panel_bounds.set(Bounds::default());
+                                this.sync_hover_if_active(window, cx);
                                 cx.notify();
                             }))
                             .child("关闭"),
@@ -2673,12 +2876,8 @@ impl DevicitApp {
 
     fn add_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let devices = self.hidden_ready_devices();
-        div()
-            .id("add-picker")
-            .absolute()
-            .top(px(TITLEBAR_HEIGHT + 6.))
-            .right(px(10.))
-            .w(px(260.))
+        let card = div()
+            .w_full()
             .p(px(8.))
             .rounded(px(10.))
             .bg(theme::bg_elevated())
@@ -2704,8 +2903,10 @@ impl DevicitApp {
                     .rounded(px(7.))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::bg_hover()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.start_device(serial.clone(), cx);
+                        this.add_picker_bounds.set(Bounds::default());
+                        this.sync_hover_if_active(window, cx);
                     }))
                     .child(
                         div()
@@ -2714,7 +2915,15 @@ impl DevicitApp {
                             .text_color(theme::text_primary())
                             .child(format!("{} · {}", d.platform.label(), d.name)),
                     )
-            }))
+            }));
+
+        self.floating_panel(
+            "add-picker",
+            260.,
+            self.add_picker_bounds.clone(),
+            card,
+            cx,
+        )
     }
 
     fn pane_view(
@@ -4208,5 +4417,24 @@ mod tests {
             DevicitApp::format_connecting_stage(&slow),
             "正在挂载开发者镜像（首次较慢）… (4s)"
         );
+    }
+
+    #[test]
+    fn open_floating_panel_blocks_video_hit_test_within_its_bounds() {
+        let panel = gpui::Bounds {
+            origin: gpui::point(gpui::px(120.), gpui::px(44.)),
+            size: gpui::size(gpui::px(260.), gpui::px(80.)),
+        };
+        let inside = gpui::point(gpui::px(200.), gpui::px(70.));
+        let outside = gpui::point(gpui::px(80.), gpui::px(200.));
+
+        assert!(DevicitApp::point_in_open_panel(true, panel, inside));
+        assert!(!DevicitApp::point_in_open_panel(true, panel, outside));
+        assert!(!DevicitApp::point_in_open_panel(false, panel, inside));
+        assert!(!DevicitApp::point_in_open_panel(
+            true,
+            gpui::Bounds::default(),
+            inside
+        ));
     }
 }

@@ -145,7 +145,10 @@ pub struct Prefs {
     pub adb_path: Option<PathBuf>,
     #[serde(default)]
     pub hdc_path: Option<PathBuf>,
+    #[serde(default)]
     pub window: Option<WindowGeom>,
+    #[serde(default)]
+    pub always_on_top: bool,
     #[serde(default)]
     pub layout_version: u32,
     #[serde(default = "default_stay_awake")]
@@ -168,6 +171,7 @@ impl Default for Prefs {
             adb_path: None,
             hdc_path: None,
             window: None,
+            always_on_top: false,
             layout_version: CURRENT_LAYOUT_VERSION,
             stay_awake: true,
             stay_awake_dirty: false,
@@ -206,6 +210,13 @@ impl Prefs {
         let mut disk = Self::load();
         disk.window = self.window.clone();
         disk.layout_version = self.layout_version;
+        disk.save()
+    }
+
+    pub fn save_always_on_top(&self) -> Result<()> {
+        let _guard = prefs_file_lock().lock();
+        let mut disk = Self::load();
+        disk.always_on_top = self.always_on_top;
         disk.save()
     }
 
@@ -336,6 +347,19 @@ mod tests {
         assert!(prefs.update.auto_check);
         assert_eq!(prefs.update.skipped_version, None);
         assert_eq!(prefs.update.last_check_ts, None);
+        assert!(!prefs.always_on_top);
+    }
+
+    #[test]
+    fn always_on_top_roundtrip_preserves_other_fields() {
+        let mut disk = Prefs::default();
+        disk.set_device_crosshair("SERIAL-A", true);
+        disk.always_on_top = true;
+
+        let serialized = serde_json::to_string(&disk).unwrap();
+        let parsed: Prefs = serde_json::from_str(&serialized).unwrap();
+        assert!(parsed.always_on_top);
+        assert!(parsed.crosshair_for("SERIAL-A"));
     }
 
     #[test]

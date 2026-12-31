@@ -32,7 +32,7 @@ idevice = { version = "=0.1.68", features = [
 libc = "0.2"
 log = "0.4"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3.2", features = ["NSCursor"] }
+objc2-app-kit = { version = "0.3.2", features = ["NSCursor", "NSView", "NSWindow"] }
 objc2-core-foundation = { version = "0.3.2", features = ["CFArray", "CFDictionary", "CFString", "CFNumber"] }
 objc2-core-media = { version = "0.3.2", features = ["CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime"] }
 objc2-core-video = { version = "0.3.2", features = ["CVPixelBuffer", "CVPixelBufferPool"] }
@@ -50,6 +50,7 @@ objc2-foundation = { version = "0.3.2", features = [
 ] }
 objc2-video-toolbox = { version = "0.3.2", features = ["VTCompressionProperties", "VTCompressionSession", "VTDecompressionProperties", "VTDecompressionSession", "VTErrors", "VTPixelTransferSession", "VTSession", "block2", "objc2-core-media", "objc2-core-video"] }
 parking_lot = "0.13"
+raw-window-handle = "0.6"
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
